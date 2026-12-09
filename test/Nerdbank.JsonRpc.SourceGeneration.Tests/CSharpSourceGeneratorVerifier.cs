@@ -25,7 +25,7 @@ internal static class CSharpSourceGeneratorVerifier
 		{
 			CompilerDiagnostics = compilerDiagnostics,
 			TestCode = source,
-			ReferenceAssemblies = TestCompilationResources.Net10,
+			ReferenceAssemblies = TestCompilationResources.CurrentFramework,
 			TestBehaviors = validateGeneratedCode
 				? TestBehaviors.SkipGeneratedSourcesCheck
 				: TestBehaviors.SkipGeneratedCodeCheck | TestBehaviors.SkipGeneratedSourcesCheck,

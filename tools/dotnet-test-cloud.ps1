@@ -56,6 +56,8 @@ $testLogs = Join-Path $ArtifactStagingFolder test_logs
 
 $globalJson = Get-Content $PSScriptRoot/../global.json | ConvertFrom-Json
 $isMTP = $globalJson.test.runner -eq 'Microsoft.Testing.Platform'
+# Consumers can append MSBuild properties here, e.g. '-p:Platform=NonWindows'.
+$msbuildArgs = @()
 $extraArgs = @()
 $failedTests = 0
 
@@ -92,7 +94,6 @@ if ($isMTP) {
         throw "Expected exactly one solution file in $RepoRoot, but found $($solutionFiles.Count)."
     }
 
-    $solutionPath = $solutionFiles[0].FullName
     $testProjects = @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'test') -Recurse -Filter '*.csproj')
     $nonTUnitProjects = @(
         foreach ($testProject in $testProjects) {
@@ -104,7 +105,16 @@ if ($isMTP) {
     )
     if ($nonTUnitProjects.Count -gt 0) {
         foreach ($testProject in $nonTUnitProjects) {
-            & $dotnet test $testProject.FullName --no-build -c $Configuration -bl:"$testBinLog" -- --filter-not-trait 'TestCategory=FailsInCloudTest' @mtpArgs @dumpSwitches @extraArgs
+            & $dotnet test $testProject.FullName `
+                --no-build `
+                -c $Configuration `
+                -bl:"$testBinLog" `
+                @msbuildArgs `
+                -- `
+                --filter-not-trait 'TestCategory=FailsInCloudTest' `
+                @mtpArgs `
+                @dumpSwitches `
+                @extraArgs
             if ($LASTEXITCODE -ne 0) { $failedTests += 1 }
         }
     }
@@ -120,7 +130,7 @@ if ($isMTP) {
             if (-not $NoCoverage) {
                 $ilRunArgs += @('--coverage-output', "$($project.BaseName)_${framework}_IL.cobertura.xml")
             }
-            & $dotnet run --project $project.FullName --no-build -c $Configuration --framework $framework -- '--treenode-filter=/**[Category!=FailsInCloudTest]' @ilRunArgs @dumpSwitches @extraArgs
+            & $dotnet run --project $project.FullName --no-build -c $Configuration --framework $framework @msbuildArgs -- '--treenode-filter=/**[Category!=FailsInCloudTest]' @ilRunArgs @dumpSwitches @extraArgs
             if ($LASTEXITCODE -ne 0) { $failedTests += 1 }
         }
     }
@@ -150,7 +160,7 @@ if ($isMTP) {
                 ,'--report-trx'
                 ,'--report-trx-filename',"$($nativeAotTest.ProjectName)_$($nativeAotTest.TargetFramework)_NativeAOT_{arch}.trx"
             )
-            if ($IsWindows) {
+            if (-not ($IsMacOS -or $IsLinux)) { # i.e. $IsWindows, which is not defined on Windows PowerShell
                 $nativeAotArgs += $dumpSwitches
             }
             Write-Host "Running NativeAOT TUnit tests from '$testExecutable'." -ForegroundColor Cyan
@@ -177,6 +187,7 @@ if ($isMTP) {
         --blame-hang-timeout 60s `
         --blame-crash `
         -bl:"$testBinLog" `
+        @msbuildArgs `
         --diag "$testDiagLog;TraceLevel=info" `
         --logger trx `
         @coverageArgs `
