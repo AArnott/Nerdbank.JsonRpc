@@ -890,7 +890,9 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 		/// <summary>
 		/// Starts <see cref="CancellationTokenSource.Cancel()"/> on its own thread.
 		/// When callbacks are strictly last-registered first, waits until the linked sentinel has been entered.
-		/// Otherwise waits only until the linked flag is visible, so an earlier callback cannot block the prefetch token.
+		/// Otherwise waits until the linked flag is visible, or until the worker finishes because the iterator
+		/// disposed that source first. Waiting for the sentinel instead can sit behind an iterator callback
+		/// that itself waits for the prefetch token.
 		/// </summary>
 		/// <param name="linked">The compiler-linked source.</param>
 		private void StartLinkedCancelWorker(CancellationTokenSource linked)
@@ -922,7 +924,7 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			}
 
 #if NETFRAMEWORK
-			this.WaitUntilLinkedFlag(linked);
+			this.WaitUntilLinkedFlag(linked, work);
 #elif NET
 			work.WaitUntilCallbacksEntered();
 #else
@@ -932,7 +934,7 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			}
 			else
 			{
-				this.WaitUntilLinkedFlag(linked);
+				this.WaitUntilLinkedFlag(linked, work);
 			}
 #endif
 		}
@@ -965,25 +967,25 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 #endif
 
 #if !NET
-		/// <summary>Blocks until the linked token's flag is visible, without waiting for its callbacks.</summary>
+		/// <summary>
+		/// Blocks until the linked token's flag is visible, or the cancel worker has finished without setting it.
+		/// Does not wait for linked callbacks.
+		/// </summary>
 		/// <param name="linked">The compiler-linked source.</param>
-		private void WaitUntilLinkedFlag(CancellationTokenSource linked)
+		/// <param name="work">The worker calling <see cref="CancellationTokenSource.Cancel()"/>.</param>
+		private void WaitUntilLinkedFlag(CancellationTokenSource linked, LinkedCancelWork work)
 		{
 			if (!TryReadToken(linked, out CancellationToken token) || IsCancellationRequested(token))
 			{
 				return;
 			}
 
-			try
-			{
-				// The flag is set before callbacks run. Waiting for the sentinel instead can sit behind
-				// an iterator callback that itself waits for this prefetch token.
-				token.WaitHandle.WaitOne();
-			}
-			catch (ObjectDisposedException)
-			{
-				// The linked source was disposed as cancellation completed.
-			}
+			// The flag is set before callbacks run. Waiting for the sentinel instead can sit behind
+			// an iterator callback that itself waits for this prefetch token.
+			// Natural completion disposes the linked source without setting that flag. On Framework,
+			// disposal closes the wait handle and does not wake a thread already inside the wait, so the
+			// worker's finished event has to be an alternative: Cancel throws and Run still signals it.
+			work.WaitUntilFlagOrFinished(token);
 		}
 #endif
 
@@ -1266,6 +1268,32 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 					this.finished.Dispose();
 				}
 			}
+
+#if !NET
+			/// <summary>
+			/// Blocks until <paramref name="token"/> is signaled or <see cref="Run"/> has finished.
+			/// </summary>
+			/// <param name="token">The linked token. Its wait handle is signaled before callbacks run.</param>
+			/// <remarks>
+			/// <see cref="Run"/> disposes <see cref="finished"/> after signaling it. A dispose that wins that race
+			/// throws, and that is still an end to the wait: the worker has already left <see cref="CancellationTokenSource.Cancel()"/>.
+			/// </remarks>
+			internal void WaitUntilFlagOrFinished(CancellationToken token)
+			{
+				try
+				{
+					if (!IsCancellationRequested(token))
+					{
+						WaitHandle.WaitAny(new WaitHandle[] { token.WaitHandle, this.finished });
+					}
+				}
+				catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException or AbandonedMutexException)
+				{
+					// The linked source was disposed, or closing its handle failed the wait.
+					// Run still signals finished when Cancel does not set the flag.
+				}
+			}
+#endif
 
 			/// <summary>Blocks until the linked sentinel has been entered or <see cref="Run"/> has finished without one.</summary>
 			internal void WaitUntilCallbacksEntered()

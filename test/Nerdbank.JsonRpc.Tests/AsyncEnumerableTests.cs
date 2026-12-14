@@ -771,6 +771,50 @@ public partial class AsyncEnumerableTests : TestBase
 	}
 
 	/// <summary>
+	/// Natural completion disposes the compiler-linked source. A cancel already waiting on that source
+	/// must finish when completion wins and the source is disposed before <see cref="CancellationTokenSource.Cancel()"/>.
+	/// </summary>
+	/// <returns>A task representing the test.</returns>
+	[Test]
+	public async Task NaturalCompletionDuringLinkedCancelDoesNotHang()
+	{
+#if NET
+		if (!RuntimeFeature.IsDynamicCodeSupported)
+		{
+			Skip.Test("NativeAOT does not expose the compiler-generated linked cancellation field this race reaches.");
+			return;
+		}
+#endif
+
+		for (int i = 0; i < 20; i++)
+		{
+			using CancellationTokenSource captured = new();
+			using CancellationTokenSource enumeration = CancellationTokenSource.CreateLinkedTokenSource(this.TimeoutToken);
+			NaturalCompletionIterator iterator = new();
+			IAsyncEnumerable<int> prefetched = await iterator.Produce(captured.Token).WithPrefetchAsync(1, enumeration.Token);
+			await using IAsyncEnumerator<int> enumerator = prefetched.GetAsyncEnumerator(enumeration.Token);
+			Assert.True(await enumerator.MoveNextAsync());
+
+			Task<bool> completing = enumerator.MoveNextAsync().AsTask();
+			await iterator.WaitingToFinish.Task.WithCancellation(this.TimeoutToken);
+			Task cancel = Task.Run(enumeration.Cancel);
+			iterator.Finish.TrySetResult(true);
+			try
+			{
+				await completing.WithCancellation(this.TimeoutToken);
+			}
+			catch (OperationCanceledException) when (!this.TimeoutToken.IsCancellationRequested)
+			{
+				// Cancellation reached the iterator as it finished. Either order must unblock.
+			}
+
+			await cancel.WithCancellation(this.TimeoutToken);
+			Assert.False(this.TimeoutToken.IsCancellationRequested);
+			Assert.False(captured.IsCancellationRequested);
+		}
+	}
+
+	/// <summary>
 	/// A linked-token callback that waits for <see langword="finally"/> must not keep the prefetch token from being canceled.
 	/// <see langword="finally"/> waits for that prefetch token.
 	/// </summary>
@@ -1289,6 +1333,26 @@ public partial class AsyncEnumerableTests : TestBase
 
 				return inner;
 			}
+		}
+	}
+
+	/// <summary>
+	/// Yields once, then waits until the test lets it finish. Finishing disposes the compiler-linked source.
+	/// </summary>
+	private sealed class NaturalCompletionIterator
+	{
+		internal TaskCompletionSource<bool> WaitingToFinish { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+		internal TaskCompletionSource<bool> Finish { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+		public IAsyncEnumerable<int> Produce(CancellationToken captured) => this.Run(captured);
+
+		private async IAsyncEnumerable<int> Run([EnumeratorCancellation] CancellationToken cancellationToken)
+		{
+			yield return 1;
+			this.WaitingToFinish.TrySetResult(true);
+			await this.Finish.Task.ConfigureAwait(false);
+			cancellationToken.ThrowIfCancellationRequested();
 		}
 	}
 
