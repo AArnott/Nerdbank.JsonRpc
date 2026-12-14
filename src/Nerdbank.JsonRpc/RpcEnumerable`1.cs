@@ -133,9 +133,10 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			cancellationToken.ThrowIfCancellationRequested();
 			if (this.startedEnumerator is null)
 			{
-				// A cancel queued from inside GetAsyncEnumerator must not reach the compiler-linked source
-				// until that source has been observed. Parent cancellation otherwise cancels it before a
-				// sentinel can be registered, and disposal can drop callbacks that were not snapshotted.
+				// A cancel queued from inside GetAsyncEnumerator must not cancel this token until the
+				// compiler-linked source has been observed. Parent cancellation is what runs that link,
+				// and doing it first lets disposal drop callbacks that have not been snapshotted.
+				// The start thread itself does not wait, so an inline cancel cannot deadlock on itself.
 				this.enumerationCancellation.BeginStartingEnumerator();
 				try
 				{
@@ -170,9 +171,6 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 		}
 		finally
 		{
-			// Unblock a cancel that was queued before the enumerator could be started, including when
-			// starting throws or the caller token is already canceled.
-			this.enumerationCancellation?.CompleteStartingEnumerator();
 			if (!keepEnumerator)
 			{
 				this.startedEnumerator = null;
@@ -331,7 +329,9 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 		/// </summary>
 		/// <remarks>
 		/// A cancel queued from that call waits until <see cref="CompleteStartingEnumerator"/> unless it is running
-		/// on this same thread. The inline fallback cannot wait: the enumerator call has not returned yet.
+		/// on this same thread. Waiting on the start thread would deadlock: that thread has not returned from
+		/// <see cref="IAsyncEnumerable{T}.GetAsyncEnumerator"/> yet. A queued cancel that instead ran before the
+		/// enumerator was visible would cancel the compiler-linked source with no sentinel.
 		/// </remarks>
 		internal void BeginStartingEnumerator()
 			=> Volatile.Write(ref this.enumeratorStartThreadId, Environment.CurrentManagedThreadId);
@@ -474,7 +474,10 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 				waiter = this.signaled;
 			}
 
-			if (!linked)
+			// A sentinel exists only for a cancel this owner queued after the linked source was visible.
+			// An adopted request source is canceled directly, and its compiler-link callback is what flips
+			// the linked token. Waiting on that token's handle is what completes this waiter.
+			if (!(linked && this.SentinelWillPublish()))
 			{
 				this.ArmWait(observed);
 			}
@@ -607,6 +610,35 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			return false;
 		}
 
+		/// <summary>
+		/// Determines whether the linked-token wait handle must not publish the disposal signal.
+		/// </summary>
+		/// <returns>
+		/// <see langword="true"/> when this owner has queued cancellation of a compiler-linked source and the
+		/// sentinel has not yet been entered. That wait handle is set before callbacks are snapshotted.
+		/// </returns>
+		private bool SentinelWillPublish()
+		{
+			lock (this.gate)
+			{
+				return this.cancelScheduled
+					&& Volatile.Read(ref this.compilerLinked) is not null
+					&& this.linkedCallbacksEntered is not { IsSet: true };
+			}
+		}
+
+		/// <summary>
+		/// Determines whether a linked sentinel is armed and has not been entered.
+		/// </summary>
+		/// <returns><see langword="true"/> when disposal must not proceed from a later publish.</returns>
+		private bool LinkedSentinelPending()
+		{
+			lock (this.gate)
+			{
+				return this.linkedCallbacksEntered is { IsSet: false };
+			}
+		}
+
 		/// <summary>Blocks until the enumerator start attempt has finished, unless this is that start's thread.</summary>
 		private void WaitUntilEnumeratorObserved()
 		{
@@ -628,6 +660,8 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 		{
 			// GetAsyncEnumerator may have queued this before the compiler-linked source was visible.
 			// Canceling the parent now would cancel that source with no sentinel, and disposal could drop its callbacks.
+			// A start that blocks on this token cannot be resumed until Cancel runs, so this wait and that start
+			// can stick. Delivering Cancel first reopens the dropped-callback race this wait exists to close.
 			this.WaitUntilEnumeratorObserved();
 
 			// The compiler link is one of this source's callbacks. Set the linked flag first so a callback
@@ -647,9 +681,13 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			}
 			finally
 			{
-				// The wait handle is what unblocks disposal. Publishing here only covers a waiter that raced
-				// ahead of the flag; it does not make disposal depend on callback order.
-				this.PublishSignaled();
+				// The sentinel publishes once callbacks are snapshotted. Publishing here while that sentinel
+				// is armed and has not been entered would let disposal drop registrations that have not been taken.
+				if (!this.LinkedSentinelPending())
+				{
+					this.PublishSignaled();
+				}
+
 				this.CompleteCancel();
 			}
 		}
@@ -723,17 +761,27 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 
 			if (IsCancellationRequested(token))
 			{
-				// Already canceled. If this owner armed a sentinel, that callback publishes the signal.
-				// Publishing here as well would let disposal run before the snapshot.
-				bool sentinelArmed;
+				// Already canceled. If this owner armed a sentinel, wait until that callback has been entered.
+				// Returning first lets Cancel publish the disposal signal before the snapshot.
+				ManualResetEventSlim? entered;
 				lock (this.gate)
 				{
-					sentinelArmed = this.linkedCallbacksEntered is not null;
+					entered = this.linkedCallbacksEntered;
 				}
 
-				if (!sentinelArmed)
+				if (entered is null)
 				{
 					this.PublishSignaled();
+					return;
+				}
+
+				try
+				{
+					entered.Wait();
+				}
+				catch (ObjectDisposedException)
+				{
+					// Release already dropped the event after the callbacks finished.
 				}
 
 				return;
@@ -862,7 +910,7 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 
 			if (IsCancellationRequested(token))
 			{
-				this.PublishSignaled();
+				this.PublishFromWaitHandle();
 				return;
 			}
 
@@ -870,7 +918,7 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			{
 				RegisteredWaitHandle registration = ThreadPool.RegisterWaitForSingleObject(
 					token.WaitHandle,
-					static (state, timedOut) => ((OwnedCancellation)state!).PublishSignaled(),
+					static (state, timedOut) => ((OwnedCancellation)state!).PublishFromWaitHandle(),
 					this,
 					Timeout.Infinite,
 					executeOnlyOnce: true);
@@ -896,14 +944,14 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 				// Cancellation can win the race between the check above and the registration.
 				if (IsCancellationRequested(token))
 				{
-					this.PublishSignaled();
+					this.PublishFromWaitHandle();
 				}
 			}
 			catch (NotSupportedException)
 			{
 				if (IsCancellationRequested(token))
 				{
-					this.PublishSignaled();
+					this.PublishFromWaitHandle();
 				}
 			}
 			catch (ObjectDisposedException)
@@ -970,6 +1018,20 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 				{
 					// Release already dropped the event.
 				}
+			}
+
+			this.PublishSignaled();
+		}
+
+		/// <summary>
+		/// Publishes from the observed token's wait handle unless a linked sentinel still has to run.
+		/// That handle is set before callbacks are snapshotted.
+		/// </summary>
+		private void PublishFromWaitHandle()
+		{
+			if (this.SentinelWillPublish())
+			{
+				return;
 			}
 
 			this.PublishSignaled();
@@ -1073,10 +1135,13 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 				catch (Exception ex) when (ex is ObjectDisposedException or AggregateException)
 				{
 					// Already disposed, or a callback threw after the flag was set.
-					this.owner.NoteLinkedCallbacksEntered();
 				}
 				finally
 				{
+					// Cancel can return without running the sentinel when the iterator disposes the linked
+					// source after the flag is set and before registrations are snapshotted. Waiters block
+					// on the sentinel event once it exists, so leaving Run must set that event too.
+					this.owner.NoteLinkedCallbacksEntered();
 					try
 					{
 						this.finished.Set();
