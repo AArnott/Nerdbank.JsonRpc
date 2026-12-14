@@ -285,6 +285,20 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 	/// </summary>
 	private sealed class OwnedCancellation
 	{
+#if NETSTANDARD2_0
+		/// <summary>
+		/// <see langword="true"/> when the last callback registered on a token runs before older ones.
+		/// </summary>
+		/// <remarks>
+		/// .NET Framework buckets callbacks by thread id and walks those buckets from the lowest index.
+		/// A sentinel registered on the cancel worker can run after an iterator callback that waits for
+		/// disposal, and waiting for the sentinel then deadlocks. Core runtimes invoke callbacks strictly
+		/// last-registered first, so the sentinel is a real snapshot barrier there.
+		/// </remarks>
+		private static readonly bool LinkedCallbacksRunStrictlyFirst =
+			typeof(CancellationTokenSource).Assembly.FullName is not string name || !name.StartsWith("mscorlib,", StringComparison.Ordinal);
+#endif
+
 		private readonly CancellationTokenSource source;
 		private readonly InboundRequestCancellation? lease;
 		private readonly bool ownsSource;
@@ -619,6 +633,18 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 		/// </returns>
 		private bool SentinelWillPublish()
 		{
+#if NETFRAMEWORK
+			return false;
+#elif NET
+			return this.SentinelWillPublishCore();
+#else
+			return LinkedCallbacksRunStrictlyFirst && this.SentinelWillPublishCore();
+#endif
+		}
+
+#if !NETFRAMEWORK
+		private bool SentinelWillPublishCore()
+		{
 			lock (this.gate)
 			{
 				return this.cancelScheduled
@@ -626,6 +652,7 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 					&& this.linkedCallbacksEntered is not { IsSet: true };
 			}
 		}
+#endif
 
 		/// <summary>
 		/// Determines whether a linked sentinel is armed and has not been entered.
@@ -633,11 +660,24 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 		/// <returns><see langword="true"/> when disposal must not proceed from a later publish.</returns>
 		private bool LinkedSentinelPending()
 		{
+#if NETFRAMEWORK
+			return false;
+#elif NET
+			return this.LinkedSentinelPendingCore();
+#else
+			return LinkedCallbacksRunStrictlyFirst && this.LinkedSentinelPendingCore();
+#endif
+		}
+
+#if !NETFRAMEWORK
+		private bool LinkedSentinelPendingCore()
+		{
 			lock (this.gate)
 			{
 				return this.linkedCallbacksEntered is { IsSet: false };
 			}
 		}
+#endif
 
 		/// <summary>Blocks until the enumerator start attempt has finished, unless this is that start's thread.</summary>
 		private void WaitUntilEnumeratorObserved()
@@ -763,27 +803,21 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			{
 				// Already canceled. If this owner armed a sentinel, wait until that callback has been entered.
 				// Returning first lets Cancel publish the disposal signal before the snapshot.
-				ManualResetEventSlim? entered;
-				lock (this.gate)
+				// Framework does not run that sentinel first, so waiting for it deadlocks behind an iterator callback.
+#if NETFRAMEWORK
+				this.PublishSignaled();
+#elif NET
+				this.WaitForLinkedSentinel();
+#else
+				if (LinkedCallbacksRunStrictlyFirst)
 				{
-					entered = this.linkedCallbacksEntered;
+					this.WaitForLinkedSentinel();
 				}
-
-				if (entered is null)
+				else
 				{
 					this.PublishSignaled();
-					return;
 				}
-
-				try
-				{
-					entered.Wait();
-				}
-				catch (ObjectDisposedException)
-				{
-					// Release already dropped the event after the callbacks finished.
-				}
-
+#endif
 				return;
 			}
 
@@ -848,7 +882,9 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 		}
 
 		/// <summary>
-		/// Starts <see cref="CancellationTokenSource.Cancel()"/> on its own thread and waits until the linked sentinel has been entered.
+		/// Starts <see cref="CancellationTokenSource.Cancel()"/> on its own thread.
+		/// When callbacks are strictly last-registered first, waits until the linked sentinel has been entered.
+		/// Otherwise waits only until the linked flag is visible, so an earlier callback cannot block the prefetch token.
 		/// </summary>
 		/// <param name="linked">The compiler-linked source.</param>
 		private void StartLinkedCancelWorker(CancellationTokenSource linked)
@@ -879,8 +915,71 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 				}
 			}
 
+#if NETFRAMEWORK
+			this.WaitUntilLinkedFlag(linked);
+#elif NET
 			work.WaitUntilCallbacksEntered();
+#else
+			if (LinkedCallbacksRunStrictlyFirst)
+			{
+				work.WaitUntilCallbacksEntered();
+			}
+			else
+			{
+				this.WaitUntilLinkedFlag(linked);
+			}
+#endif
 		}
+
+#if !NETFRAMEWORK
+		/// <summary>Blocks until an armed linked sentinel has been entered.</summary>
+		private void WaitForLinkedSentinel()
+		{
+			ManualResetEventSlim? entered;
+			lock (this.gate)
+			{
+				entered = this.linkedCallbacksEntered;
+			}
+
+			if (entered is null)
+			{
+				this.PublishSignaled();
+				return;
+			}
+
+			try
+			{
+				entered.Wait();
+			}
+			catch (ObjectDisposedException)
+			{
+				// Release already dropped the event after the callbacks finished.
+			}
+		}
+#endif
+
+#if !NET
+		/// <summary>Blocks until the linked token's flag is visible, without waiting for its callbacks.</summary>
+		/// <param name="linked">The compiler-linked source.</param>
+		private void WaitUntilLinkedFlag(CancellationTokenSource linked)
+		{
+			if (!TryReadToken(linked, out CancellationToken token) || IsCancellationRequested(token))
+			{
+				return;
+			}
+
+			try
+			{
+				// The flag is set before callbacks run. Waiting for the sentinel instead can sit behind
+				// an iterator callback that itself waits for this prefetch token.
+				token.WaitHandle.WaitOne();
+			}
+			catch (ObjectDisposedException)
+			{
+				// The linked source was disposed as cancellation completed.
+			}
+		}
+#endif
 
 		private bool TryGetObservedToken(out CancellationToken observed)
 		{
