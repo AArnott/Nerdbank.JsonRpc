@@ -171,6 +171,12 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 		}
 		finally
 		{
+			// An already-canceled caller runs CancelFromLinkedToken inside Register, before
+			// ThrowIfCancellationRequested can start the enumerator. CancelCore waits until that
+			// start is marked finished. Skipping it must still complete the handshake, or the
+			// queued worker waits forever and Release cannot drop the owner.
+			this.enumerationCancellation?.CompleteStartingEnumerator();
+
 			if (!keepEnumerator)
 			{
 				this.startedEnumerator = null;
