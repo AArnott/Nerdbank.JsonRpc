@@ -25,28 +25,8 @@ internal sealed class InboundRequestCancellation
 	/// <summary>Gets the token handed to the target method.</summary>
 	internal CancellationToken Token => this.source.Token;
 
-	/// <summary>
-	/// Registers work that has to run around <see cref="Cancel"/> for one prefetched iterator.
-	/// </summary>
-	/// <param name="queued">
-	/// Invoked on the <see cref="Cancel"/> caller before cancellation is queued.
-	/// Must not wait. Disposal uses it to notice that cancellation has started.
-	/// </param>
-	/// <param name="begin">
-	/// Invoked on the cancel worker immediately before <see cref="CancellationTokenSource.Cancel()"/>.
-	/// Disposing the returned value runs after that call returns.
-	/// </param>
-	internal void AttachLinkedCancellation(Action queued, Func<IDisposable> begin)
-	{
-		lock (this.gate)
-		{
-			this.linkedRegistrations ??= new List<LinkedCancellationRegistration>(1);
-			this.linkedRegistrations.Add(new LinkedCancellationRegistration(queued, begin));
-		}
-	}
-
-	/// <summary>Drops a registration added by <see cref="AttachLinkedCancellation"/>.</summary>
-	/// <param name="queued">The delegate previously passed to <see cref="AttachLinkedCancellation"/>.</param>
+	/// <summary>Drops a registration added by <see cref="TryArmEnumeration"/>.</summary>
+	/// <param name="queued">The delegate previously passed to <see cref="TryArmEnumeration"/>.</param>
 	internal void DetachLinkedCancellation(Action queued)
 	{
 		lock (this.gate)
@@ -68,12 +48,22 @@ internal sealed class InboundRequestCancellation
 
 	/// <summary>
 	/// Holds the source for a prefetched iterator and makes a later <see cref="Cancel"/> leave the caller's stack.
+	/// The hook is registered under the same lock that <see cref="Cancel"/> uses to copy its callbacks,
+	/// so a cancel cannot snapshot an empty list and then miss this iterator.
 	/// </summary>
+	/// <param name="queued">
+	/// Invoked on the <see cref="Cancel"/> caller before cancellation is queued.
+	/// Must not wait. Disposal uses it to notice that cancellation has started.
+	/// </param>
+	/// <param name="begin">
+	/// Invoked on the cancel worker immediately before <see cref="CancellationTokenSource.Cancel()"/>.
+	/// Disposing the returned value runs after that call returns.
+	/// </param>
 	/// <returns>
 	/// <see langword="false"/> when cancellation has already started on the caller's stack,
 	/// so the iterator must not attach callbacks to <see cref="Token"/> from this call.
 	/// </returns>
-	internal bool TryArmEnumeration()
+	internal bool TryArmEnumeration(Action queued, Func<IDisposable> begin)
 	{
 		lock (this.gate)
 		{
@@ -84,6 +74,8 @@ internal sealed class InboundRequestCancellation
 
 			this.remaining++;
 			this.enumerationArmed = true;
+			this.linkedRegistrations ??= new List<LinkedCancellationRegistration>(1);
+			this.linkedRegistrations.Add(new LinkedCancellationRegistration(queued, begin));
 			return true;
 		}
 	}

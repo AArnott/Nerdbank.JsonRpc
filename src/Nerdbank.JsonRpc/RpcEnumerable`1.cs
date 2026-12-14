@@ -104,9 +104,9 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 		// run on the shutdown stack and registering the iterator there can block Completion.
 		if (this.enumerationCancellation is null)
 		{
-			if (this.requestCancellation is InboundRequestCancellation request && request.TryArmEnumeration())
+			if (this.requestCancellation is InboundRequestCancellation request && OwnedCancellation.TryAdopt(request) is { } adopted)
 			{
-				this.enumerationCancellation = OwnedCancellation.Adopt(request);
+				this.enumerationCancellation = adopted;
 			}
 			else
 			{
@@ -309,15 +309,19 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 		internal static OwnedCancellation Create() => new(new CancellationTokenSource(), lease: null, ownsSource: true);
 
 		/// <summary>Cancels and releases an existing request source instead of a private one.</summary>
-		/// <param name="lease">The request lease. The caller has already armed it.</param>
-		/// <returns>The cancellation owner.</returns>
-		internal static OwnedCancellation Adopt(InboundRequestCancellation lease)
+		/// <param name="lease">The request lease.</param>
+		/// <returns>The cancellation owner, or <see langword="null"/> when cancellation has already started on the caller's stack.</returns>
+		internal static OwnedCancellation? TryAdopt(InboundRequestCancellation lease)
 		{
 			OwnedCancellation owned = new(lease.Source, lease, ownsSource: false);
 
-			// Direct request cancellation does not enter CancelCore. The hooks cancel a compiler-linked
-			// source before the request source's own callbacks, and tell disposal that this has started.
-			lease.AttachLinkedCancellation(owned.notifyParentCancelQueued, owned.beginParentCancel);
+			// Arming and the hook share Cancel's lock. A cancel that runs first is refused here.
+			// A cancel that runs after this returns snapshots the hook with the rest of the list.
+			if (!lease.TryArmEnumeration(owned.notifyParentCancelQueued, owned.beginParentCancel))
+			{
+				return null;
+			}
+
 			return owned;
 		}
 
@@ -381,10 +385,11 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			{
 				Volatile.Write(ref this.compilerLinked, linked);
 
-				// Cancellation may already be queued or finished from inside GetAsyncEnumerator, before this
-				// source was visible. Catch up off this stack: a callback waiting for finally would deadlock
-				// prefetch if it ran here, because disposal has not started.
-				queueCatchUp = this.cancelScheduled || this.IsCanceled();
+				// Cancellation may already be queued. An adopted request sets parentCancelQueued before its
+				// worker reaches source.Cancel, and that worker may have observed this field while it was still null.
+				// Publishing has to schedule the linked cancel itself, or a request callback can block the compiler
+				// link while finally waits for a token nobody else will cancel.
+				queueCatchUp = this.cancelScheduled || this.parentCancelQueued || this.IsCanceled();
 				if (queueCatchUp)
 				{
 					this.pendingCancels++;
@@ -396,14 +401,10 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 				return;
 			}
 
-			try
-			{
-				ThreadPool.QueueUserWorkItem(static state => ((OwnedCancellation)state!).CancelLinkedCatchUp(), this);
-			}
-			catch (NotSupportedException)
-			{
-				this.CancelLinkedCatchUp();
-			}
+			// Signal waits only for the flag. The linked callbacks run on their own thread, so calling it here
+			// cannot stick a callback that waits for finally onto the prefetch stack. Queueing it instead can:
+			// the request worker may already be blocked on finally and holding the only pool thread.
+			this.CancelLinkedCatchUp();
 		}
 
 		/// <summary>

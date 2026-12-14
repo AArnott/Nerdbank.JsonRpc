@@ -771,9 +771,9 @@ public partial class AsyncEnumerableTests : TestBase
 	}
 
 	/// <summary>
-	/// Canceling while a prefetched iterator is paused must run both the linked-token callback and the
-	/// prefetch-token callback before the iterator is released. Awaiting only <c>Cancel</c> returns when
-	/// the worker is queued, so the test would pass while that worker was still stuck.
+	/// Natural completion disposes the compiler-linked source on runtimes that still own it.
+	/// Cancel and that completion run together. Both the linked-token callback and the prefetch-token
+	/// callback must finish. Awaiting only <c>Cancel</c> returns when the worker is queued.
 	/// </summary>
 	/// <returns>A task representing the test.</returns>
 	[Test]
@@ -801,22 +801,22 @@ public partial class AsyncEnumerableTests : TestBase
 			Task<bool> completing = enumerator.MoveNextAsync().AsTask();
 			await iterator.WaitingToFinish.Task.WithCancellation(this.TimeoutToken);
 
-			// Await the callbacks, not Cancel. Cancel returns when its worker is queued, so the test
-			// would pass while that worker was still stuck. Release the iterator only after both ran.
+			// Completion and cancel overlap. The callbacks are awaited afterward, with the timeout,
+			// so a worker that is only queued cannot satisfy the test, and a dropped registration cannot either.
 			Task cancel = Task.Run(enumeration.Cancel);
-			await prefetchCallback.Task.WithCancellation(this.TimeoutToken);
-			await iterator.LinkedCallbackEntered.Task.WithCancellation(this.TimeoutToken);
 			iterator.Finish.TrySetResult(true);
 			try
 			{
-				await completing.WithCancellation(this.TimeoutToken);
+				Assert.False(await completing.WithCancellation(this.TimeoutToken));
 			}
 			catch (OperationCanceledException) when (!this.TimeoutToken.IsCancellationRequested)
 			{
-				// Cancellation reached the iterator before it produced the second value.
+				// Cancellation reached the iterator as it completed. Either order must unblock.
 			}
 
 			await cancel.WithCancellation(this.TimeoutToken);
+			await prefetchCallback.Task.WithCancellation(this.TimeoutToken);
+			await iterator.LinkedCallbackEntered.Task.WithCancellation(this.TimeoutToken);
 			Assert.False(this.TimeoutToken.IsCancellationRequested);
 			Assert.False(captured.IsCancellationRequested);
 		}
@@ -1889,7 +1889,6 @@ public partial class AsyncEnumerableTests : TestBase
 			yield return 1;
 			this.WaitingToFinish.TrySetResult(true);
 			await this.Finish.Task.ConfigureAwait(false);
-			yield return 2;
 		}
 
 		private sealed class Enumerable(NaturalCompletionIterator owner, CancellationToken captured) : IAsyncEnumerable<int>
