@@ -277,12 +277,15 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 		private readonly InboundRequestCancellation? lease;
 		private readonly bool ownsSource;
 		private readonly object gate = new();
+		private readonly Action notifyParentCancelQueued;
+		private readonly Func<IDisposable> beginParentCancel;
 		private CancellationTokenSource? compilerLinked;
 		private RegisteredWaitHandle? waitRegistration;
 		private TaskCompletionSource<bool>? signaled;
 		private ManualResetEventSlim? linkedFlag;
 		private bool published;
 		private bool cancelScheduled;
+		private bool parentCancelQueued;
 		private bool cancelFinished;
 		private int pendingCancels;
 		private bool disposeRequested;
@@ -294,6 +297,8 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			this.source = source;
 			this.lease = lease;
 			this.ownsSource = ownsSource;
+			this.notifyParentCancelQueued = this.NotifyParentCancelQueued;
+			this.beginParentCancel = this.BeginParentCancel;
 		}
 
 		/// <summary>Gets the token observed by the started enumerator.</summary>
@@ -306,7 +311,15 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 		/// <summary>Cancels and releases an existing request source instead of a private one.</summary>
 		/// <param name="lease">The request lease. The caller has already armed it.</param>
 		/// <returns>The cancellation owner.</returns>
-		internal static OwnedCancellation Adopt(InboundRequestCancellation lease) => new(lease.Source, lease, ownsSource: false);
+		internal static OwnedCancellation Adopt(InboundRequestCancellation lease)
+		{
+			OwnedCancellation owned = new(lease.Source, lease, ownsSource: false);
+
+			// Direct request cancellation does not enter CancelCore. The hooks cancel a compiler-linked
+			// source before the request source's own callbacks, and tell disposal that this has started.
+			lease.AttachLinkedCancellation(owned.notifyParentCancelQueued, owned.beginParentCancel);
+			return owned;
+		}
 
 		/// <summary>Queues cancellation so the caller's stack, including connection shutdown, is not blocked by iterator callbacks.</summary>
 		internal void CancelFromLinkedToken()
@@ -341,13 +354,24 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 		/// <remarks>
 		/// The C# compiler stores that source in a private field named <c>&lt;&gt;x__combinedTokens</c> only when the
 		/// iterator captured one cancelable token and was started with a different one. The iterator's
-		/// <see langword="finally"/> block reads the linked token. NativeAOT can trim the field from reflection;
-		/// disposal then waits on <see cref="Token"/>, whose wait handle is signaled before the compiler link runs.
+		/// <see langword="finally"/> block reads the linked token, which was copied before this method runs.
+		/// NativeAOT can trim the field from reflection; disposal then waits on <see cref="Token"/>.
 		/// </remarks>
 		internal void ObserveStartedEnumerator(object enumerator)
 		{
 			CancellationTokenSource? linked = TryGetCompilerLinkedSource(enumerator);
 			if (linked is null || ReferenceEquals(linked, this.source))
+			{
+				return;
+			}
+
+			// Cancel sets the token flag and signals its wait handle before it snapshots callback registrations.
+			// The iterator disposes this source from its completion and Dispose paths. That Dispose clears
+			// registrations that have not been snapshotted, so a callback is dropped while finally still sees
+			// a canceled token. The token the iterator reads was already copied into its state machine, so
+			// clearing the field does not change what finally observes. This owner disposes the source later,
+			// after the Cancel it started has returned. Nothing is retained beyond that enumeration.
+			if (!TryDetachCompilerLinkedSource(enumerator, linked))
 			{
 				return;
 			}
@@ -391,7 +415,10 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 		/// so a callback can block on disposal. When the compiler linked the prefetch token with the token the
 		/// iterator captured, the iterator observes the linked token. <see cref="CancelCore"/> sets that linked
 		/// flag before prefetch-token callbacks run, without waiting for the linked callbacks themselves.
-		/// Waiting only for the prefetch wait handle lets an earlier callback hold that list while disposal drops the link.
+		/// The iterator no longer disposes that source; this owner does, after <see cref="CancellationTokenSource.Cancel()"/>
+		/// returns. Waiting here is only so <see langword="finally"/> can see the flag. It does not wait for callbacks.
+		/// Waiting only for the prefetch wait handle lets an earlier callback hold that list while <see langword="finally"/>
+		/// still reads an uncanceled linked token.
 		/// A disposed linked source ends this wait. Falling back to the prefetch token can hang, because a linked
 		/// callback may still be waiting for disposal and the prefetch source is canceled only after that callback returns.
 		/// A callback that blocks on <see cref="JsonRpc.Completion"/> still runs off the shutdown path because
@@ -419,7 +446,7 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 					return default;
 				}
 
-				if (!this.cancelScheduled)
+				if (!this.cancelScheduled && !this.parentCancelQueued)
 				{
 					return default;
 				}
@@ -516,6 +543,38 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			catch (Exception ex) when (ex is NotSupportedException or FieldAccessException or TargetException or ArgumentException)
 			{
 				return null;
+			}
+		}
+
+		/// <summary>
+		/// Clears <c>&lt;&gt;x__combinedTokens</c> so the iterator will not dispose <paramref name="linked"/>.
+		/// </summary>
+		/// <param name="enumerator">The started enumerator.</param>
+		/// <param name="linked">The source currently stored in the field.</param>
+		/// <returns><see langword="true"/> when the field was cleared and this owner must dispose <paramref name="linked"/>.</returns>
+#if NET
+		[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Best-effort clear of the C# compiler's <>x__combinedTokens field. When reflection metadata is unavailable, the iterator keeps disposing that source.")]
+		[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "Best-effort clear of the C# compiler's <>x__combinedTokens field. When reflection metadata is unavailable, the iterator keeps disposing that source.")]
+#endif
+		private static bool TryDetachCompilerLinkedSource(object enumerator, CancellationTokenSource linked)
+		{
+			try
+			{
+				FieldInfo? field = enumerator.GetType().GetField(
+					"<>x__combinedTokens",
+					BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+				if (field is null || !ReferenceEquals(field.GetValue(enumerator), linked))
+				{
+					return false;
+				}
+
+				field.SetValue(enumerator, null);
+				Thread.MemoryBarrier();
+				return true;
+			}
+			catch (Exception ex) when (ex is NotSupportedException or FieldAccessException or TargetException or ArgumentException)
+			{
+				return false;
 			}
 		}
 
@@ -651,10 +710,10 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 
 			try
 			{
-				// A dedicated thread calls Cancel so its callbacks are snapshotted before it invokes them.
-				// CancelAsync can lose that race: iterator disposal clears the registration list
-				// before the queued handlers run, and the callback never starts.
+				// A dedicated thread calls Cancel so a callback that blocks on finally does not occupy the pool.
 				// This thread waits only until the flag is visible, then cancels the prefetch source.
+				// The flag is set before callbacks are snapshotted. That is safe because the iterator no longer
+				// disposes this source; DisposeCompilerLinkedSource runs only after Cancel returns.
 				// The worker keeps the pending count until the callbacks return.
 				this.StartLinkedCancelWorker(linked, token);
 			}
@@ -825,6 +884,7 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 
 		private void DisposeSource()
 		{
+			this.lease?.DetachLinkedCancellation(this.notifyParentCancelQueued);
 			this.TakeWaitRegistration()?.Unregister(null);
 			ManualResetEventSlim? flag;
 			lock (this.gate)
@@ -834,6 +894,7 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			}
 
 			flag?.Dispose();
+			this.DisposeCompilerLinkedSource();
 			if (this.lease is not null)
 			{
 				this.lease.Release();
@@ -841,6 +902,94 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			else if (this.ownsSource)
 			{
 				this.source.Dispose();
+			}
+		}
+
+		/// <summary>Records that an adopted request source is about to be canceled. Must not wait.</summary>
+		private void NotifyParentCancelQueued()
+		{
+			lock (this.gate)
+			{
+				this.parentCancelQueued = true;
+			}
+		}
+
+		/// <summary>
+		/// Cancels the compiler-linked source before an adopted request source's callbacks run.
+		/// The returned scope holds disposal until that request <see cref="CancellationTokenSource.Cancel()"/> returns.
+		/// </summary>
+		/// <returns>A scope disposed after the request source's <see cref="CancellationTokenSource.Cancel()"/> returns.</returns>
+		private IDisposable BeginParentCancel()
+		{
+			lock (this.gate)
+			{
+				if (this.released)
+				{
+					return EmptyDisposable.Instance;
+				}
+
+				this.pendingCancels++;
+			}
+
+			try
+			{
+				this.SignalCompilerLinkedToken();
+				return new ParentCancelScope(this);
+			}
+			catch (Exception)
+			{
+				this.CompleteCancel();
+				throw;
+			}
+		}
+
+		/// <summary>Disposes the compiler-linked source this owner took from the iterator.</summary>
+		private void DisposeCompilerLinkedSource()
+		{
+			CancellationTokenSource? linked = Interlocked.Exchange(ref this.compilerLinked, null);
+			if (linked is null)
+			{
+				return;
+			}
+
+			try
+			{
+				linked.Dispose();
+			}
+			catch (ObjectDisposedException)
+			{
+				// A callback on that source disposed it while cancellation was still unwinding.
+			}
+		}
+
+		/// <summary>A no-op <see cref="IDisposable"/> for a parent cancel that lost the race with release.</summary>
+		private sealed class EmptyDisposable : IDisposable
+		{
+			internal static readonly EmptyDisposable Instance = new();
+
+			private EmptyDisposable()
+			{
+			}
+
+			/// <inheritdoc/>
+			public void Dispose()
+			{
+			}
+		}
+
+		/// <summary>Drops the pending-cancel count taken by <see cref="BeginParentCancel"/>.</summary>
+		/// <param name="owner">The cancellation owner.</param>
+		private sealed class ParentCancelScope(OwnedCancellation owner) : IDisposable
+		{
+			private int disposed;
+
+			/// <inheritdoc/>
+			public void Dispose()
+			{
+				if (Interlocked.Exchange(ref this.disposed, 1) == 0)
+				{
+					owner.CompleteCancel();
+				}
 			}
 		}
 

@@ -13,6 +13,7 @@ internal sealed class AsyncEnumerableService : IAsyncEnumerableService
 	private int prefetchedBlockCanceled;
 	private int suspendedYieldCanceled;
 	private int disposalWaitCanceled;
+	private int adoptedLinkedSawCanceled;
 
 	internal TaskCompletionSource<bool> UncooperativeMoveNextStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -100,6 +101,21 @@ internal sealed class AsyncEnumerableService : IAsyncEnumerableService
 	/// <summary>Gets the signal that <see cref="GetSequenceThatBlocksDuringPrefetchAsync"/> is blocked inside prefetch.</summary>
 	internal TaskCompletionSource<bool> PrefetchDuringBlockWaiting { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+	/// <summary>Gets the private token linked with the request by <see cref="GetPrefetchedAdoptedLinkedSequenceAsync"/>.</summary>
+	internal CancellationTokenSource? AdoptedCaptured { get; private set; }
+
+	/// <summary>Gets the signal that <see cref="GetPrefetchedAdoptedLinkedSequenceAsync"/> is blocked inside prefetch.</summary>
+	internal TaskCompletionSource<bool> AdoptedLinkedBlocked { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+	/// <summary>Gets the signal set from the <see langword="finally"/> block of <see cref="GetPrefetchedAdoptedLinkedSequenceAsync"/>.</summary>
+	internal TaskCompletionSource<bool> AdoptedLinkedFinally { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+	/// <summary>Gets the signal set when the request-token callback of <see cref="GetPrefetchedAdoptedLinkedSequenceAsync"/> returns.</summary>
+	internal TaskCompletionSource<bool> AdoptedLinkedCallbackFinished { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+	/// <summary>Gets a value indicating whether <see cref="GetPrefetchedAdoptedLinkedSequenceAsync"/> observed a canceled enumerator token.</summary>
+	internal bool AdoptedLinkedSawCanceled => Volatile.Read(ref this.adoptedLinkedSawCanceled) != 0;
+
 	/// <summary>Gets the signal set from the <see langword="finally"/> block of <see cref="GetSequenceThatBlocksDuringPrefetchAsync"/>.</summary>
 	internal TaskCompletionSource<bool> PrefetchDuringBlockDisposed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -167,6 +183,13 @@ internal sealed class AsyncEnumerableService : IAsyncEnumerableService
 	/// <inheritdoc/>
 	public IAsyncEnumerable<int> GetSequenceThatBlocksDuringPrefetchAsync(CancellationToken cancellationToken)
 		=> this.BlockDuringPrefetchAsync(cancellationToken).WithJsonRpcSettings(new JsonRpcEnumerableSettings { Prefetch = 1 });
+
+	/// <inheritdoc/>
+	public IAsyncEnumerable<int> GetPrefetchedAdoptedLinkedSequenceAsync(CancellationToken cancellationToken)
+	{
+		this.AdoptedCaptured = new CancellationTokenSource();
+		return new AdoptedLinkedSequence(this, this.AdoptedCaptured.Token).WithJsonRpcSettings(new JsonRpcEnumerableSettings { Prefetch = 1 });
+	}
 
 	public IAsyncEnumerable<int> GetUncooperativeSequenceAsync(bool blockReadAhead, bool blockDispose, CancellationToken cancellationToken)
 		=> new UncooperativeSequence(this, blockReadAhead, blockDispose).WithJsonRpcSettings(new() { MaxReadAhead = blockReadAhead ? 1 : 0 });
@@ -499,6 +522,61 @@ internal sealed class AsyncEnumerableService : IAsyncEnumerableService
 					this.disposed = true;
 					await counter.IncrementAsync(CancellationToken.None);
 				}
+			}
+		}
+	}
+
+	/// <summary>
+	/// Links a private token with the request token and blocks prefetch.
+	/// The request-token callback is registered after the compiler link and waits for <see langword="finally"/>.
+	/// </summary>
+	private sealed class AdoptedLinkedSequence(AsyncEnumerableService owner, CancellationToken captured) : IAsyncEnumerable<int>
+	{
+		/// <inheritdoc/>
+		public IAsyncEnumerator<int> GetAsyncEnumerator(CancellationToken cancellationToken = default)
+		{
+			IAsyncEnumerator<int> inner = this.Run(captured).GetAsyncEnumerator(cancellationToken);
+			if (cancellationToken.CanBeCanceled)
+			{
+				// Registered after the compiler link, so this runs first when the request token is canceled
+				// and can block the link unless the linked source was canceled independently.
+				cancellationToken.Register(
+					static state =>
+					{
+						AsyncEnumerableService service = (AsyncEnumerableService)state!;
+#pragma warning disable VSTHRD002 // The callback blocks on finally; that is the hazard under test.
+						service.AdoptedLinkedFinally.Task.GetAwaiter().GetResult();
+#pragma warning restore VSTHRD002
+						service.AdoptedLinkedCallbackFinished.TrySetResult(true);
+					},
+					owner);
+			}
+
+			return inner;
+		}
+
+		private async IAsyncEnumerable<int> Run([EnumeratorCancellation] CancellationToken cancellationToken)
+		{
+			try
+			{
+				owner.AdoptedLinkedBlocked.TrySetResult(true);
+				await Task.Delay(Timeout.Infinite, cancellationToken).ConfigureAwait(false);
+				yield return 1;
+			}
+			finally
+			{
+				bool canceled;
+				try
+				{
+					canceled = cancellationToken.IsCancellationRequested;
+				}
+				catch (ObjectDisposedException)
+				{
+					canceled = true;
+				}
+
+				Volatile.Write(ref owner.adoptedLinkedSawCanceled, canceled ? 1 : 0);
+				owner.AdoptedLinkedFinally.TrySetResult(true);
 			}
 		}
 	}

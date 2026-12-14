@@ -12,6 +12,7 @@ internal sealed class InboundRequestCancellation
 {
 	private readonly CancellationTokenSource source = new();
 	private readonly object gate = new();
+	private List<LinkedCancellationRegistration>? linkedRegistrations;
 	private int remaining = 1;
 	private bool enumerationArmed;
 	private bool cancelStarted;
@@ -23,6 +24,47 @@ internal sealed class InboundRequestCancellation
 
 	/// <summary>Gets the token handed to the target method.</summary>
 	internal CancellationToken Token => this.source.Token;
+
+	/// <summary>
+	/// Registers work that has to run around <see cref="Cancel"/> for one prefetched iterator.
+	/// </summary>
+	/// <param name="queued">
+	/// Invoked on the <see cref="Cancel"/> caller before cancellation is queued.
+	/// Must not wait. Disposal uses it to notice that cancellation has started.
+	/// </param>
+	/// <param name="begin">
+	/// Invoked on the cancel worker immediately before <see cref="CancellationTokenSource.Cancel()"/>.
+	/// Disposing the returned value runs after that call returns.
+	/// </param>
+	internal void AttachLinkedCancellation(Action queued, Func<IDisposable> begin)
+	{
+		lock (this.gate)
+		{
+			this.linkedRegistrations ??= new List<LinkedCancellationRegistration>(1);
+			this.linkedRegistrations.Add(new LinkedCancellationRegistration(queued, begin));
+		}
+	}
+
+	/// <summary>Drops a registration added by <see cref="AttachLinkedCancellation"/>.</summary>
+	/// <param name="queued">The delegate previously passed to <see cref="AttachLinkedCancellation"/>.</param>
+	internal void DetachLinkedCancellation(Action queued)
+	{
+		lock (this.gate)
+		{
+			if (this.linkedRegistrations is null)
+			{
+				return;
+			}
+
+			for (int i = this.linkedRegistrations.Count - 1; i >= 0; i--)
+			{
+				if (this.linkedRegistrations[i].Queued == queued)
+				{
+					this.linkedRegistrations.RemoveAt(i);
+				}
+			}
+		}
+	}
 
 	/// <summary>
 	/// Holds the source for a prefetched iterator and makes a later <see cref="Cancel"/> leave the caller's stack.
@@ -53,6 +95,7 @@ internal sealed class InboundRequestCancellation
 	/// </summary>
 	internal void Cancel()
 	{
+		LinkedCancellationRegistration[]? registrations;
 		bool queue;
 		lock (this.gate)
 		{
@@ -63,22 +106,39 @@ internal sealed class InboundRequestCancellation
 
 			this.cancelStarted = true;
 			queue = this.enumerationArmed;
+			registrations = this.linkedRegistrations?.ToArray();
+		}
+
+		// Synchronous and non-blocking. A waiter can observe that cancellation has been requested
+		// before this method returns, including when the actual Cancel runs later on the pool.
+		if (registrations is not null)
+		{
+			for (int i = 0; i < registrations.Length; i++)
+			{
+				registrations[i].Queued();
+			}
 		}
 
 		if (!queue)
 		{
-			this.CancelCore();
+			this.CancelCore(registrations);
 			return;
 		}
 
 		try
 		{
-			ThreadPool.QueueUserWorkItem(static state => ((InboundRequestCancellation)state!).CancelCore(), this);
+			ThreadPool.QueueUserWorkItem(
+				static state =>
+				{
+					CancelWork work = (CancelWork)state!;
+					work.Owner.CancelCore(work.Registrations);
+				},
+				new CancelWork(this, registrations));
 		}
 		catch (NotSupportedException)
 		{
 			// The pool is unavailable during shutdown. Running here is the only way the iterator still observes cancellation.
-			this.CancelCore();
+			this.CancelCore(registrations);
 		}
 	}
 
@@ -114,20 +174,50 @@ internal sealed class InboundRequestCancellation
 		}
 	}
 
-	private void CancelCore()
+	private void CancelCore(LinkedCancellationRegistration[]? registrations)
 	{
+		IDisposable[]? scopes = null;
 		try
 		{
+			if (registrations is { Length: > 0 })
+			{
+				scopes = new IDisposable[registrations.Length];
+				for (int i = 0; i < registrations.Length; i++)
+				{
+					try
+					{
+						// Cancels a compiler-linked source before this source's callbacks run, so a callback
+						// registered ahead of the compiler link cannot keep the iterator's token uncanceled.
+						scopes[i] = registrations[i].Begin();
+					}
+					catch (Exception ex) when (ex is NotSupportedException or OutOfMemoryException or ThreadStartException)
+					{
+						// The linked source could not be canceled ahead of the request. Cancel the request anyway.
+					}
+				}
+			}
+
+			try
+			{
 #pragma warning disable VSTHRD103 // CancelAsync is unavailable on all target frameworks.
-			this.source.Cancel();
+				this.source.Cancel();
 #pragma warning restore VSTHRD103
-		}
-		catch (Exception ex) when (ex is ObjectDisposedException or AggregateException)
-		{
-			// The source may already have been released, or a callback may have thrown after cancellation was signaled.
+			}
+			catch (Exception ex) when (ex is ObjectDisposedException or AggregateException)
+			{
+				// The source may already have been released, or a callback may have thrown after cancellation was signaled.
+			}
 		}
 		finally
 		{
+			if (scopes is not null)
+			{
+				for (int i = scopes.Length - 1; i >= 0; i--)
+				{
+					scopes[i]?.Dispose();
+				}
+			}
+
 			bool disposeNow = false;
 			lock (this.gate)
 			{
@@ -143,5 +233,29 @@ internal sealed class InboundRequestCancellation
 				this.source.Dispose();
 			}
 		}
+	}
+
+	/// <summary>One prefetched iterator's hooks around cancellation of the shared request source.</summary>
+	/// <param name="queued">The non-blocking notification.</param>
+	/// <param name="begin">The scope that starts before <see cref="CancellationTokenSource.Cancel()"/>.</param>
+	private readonly struct LinkedCancellationRegistration(Action queued, Func<IDisposable> begin)
+	{
+		/// <summary>Gets the delegate invoked before cancellation is queued.</summary>
+		internal Action Queued { get; } = queued;
+
+		/// <summary>Gets the delegate invoked immediately before the request source is canceled.</summary>
+		internal Func<IDisposable> Begin { get; } = begin;
+	}
+
+	/// <summary>State for a queued <see cref="CancelCore"/>.</summary>
+	/// <param name="owner">The request cancellation.</param>
+	/// <param name="registrations">The hooks copied when cancellation was requested.</param>
+	private sealed class CancelWork(InboundRequestCancellation owner, LinkedCancellationRegistration[]? registrations)
+	{
+		/// <summary>Gets the request cancellation.</summary>
+		internal InboundRequestCancellation Owner { get; } = owner;
+
+		/// <summary>Gets the hooks that were registered when cancellation started.</summary>
+		internal LinkedCancellationRegistration[]? Registrations { get; } = registrations;
 	}
 }
