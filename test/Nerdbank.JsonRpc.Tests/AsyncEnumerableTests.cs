@@ -879,6 +879,72 @@ public partial class AsyncEnumerableTests : TestBase
 	}
 
 	/// <summary>
+	/// Canceling the linked token resumes prefetch before the request token is flagged.
+	/// The wire error is still <see cref="JsonRpcErrorCode.RequestCancelled"/>.
+	/// </summary>
+	/// <param name="encoding">The wire encoding.</param>
+	/// <returns>A task representing the test.</returns>
+	[Test]
+	[Arguments(JsonRpcEncoding.Json)]
+	[Arguments(JsonRpcEncoding.MessagePack)]
+	public async Task LinkedCancelBeforeRequestFlagIsRequestCancelled(JsonRpcEncoding encoding)
+	{
+		using Fixture fixture = new(encoding);
+		using CancellationTokenSource call = CancellationTokenSource.CreateLinkedTokenSource(this.TimeoutToken);
+		Task enumeration = this.EnumerateAsync(fixture.Client.GetPrefetchedInlineLinkedCancelAsync(call.Token));
+		await fixture.Service.InlineBlocked.Task.WithCancellation(this.TimeoutToken);
+		call.Cancel();
+		try
+		{
+			OperationCanceledException exception = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => enumeration.WithCancellation(this.TimeoutToken));
+			RemoteInvocationException remote = Assert.IsType<RemoteInvocationException>(exception.InnerException);
+			Assert.Equal(JsonRpcErrorCode.RequestCancelled, remote.ErrorDetails.Code);
+			Assert.False(fixture.Service.InlineCaptured!.IsCancellationRequested);
+		}
+		finally
+		{
+			fixture.Service.InlineRelease.TrySetResult(true);
+		}
+	}
+
+	/// <summary>
+	/// Request cancellation is queued while <see cref="IAsyncEnumerable{T}.GetAsyncEnumerator"/> is still paused
+	/// after the compiler link exists. Publication then has to cancel that linked source itself.
+	/// </summary>
+	/// <param name="encoding">The wire encoding.</param>
+	/// <returns>A task representing the test.</returns>
+	[Test]
+	[Arguments(JsonRpcEncoding.Json)]
+	[Arguments(JsonRpcEncoding.MessagePack)]
+	public async Task AdoptedRequestCatchUpCancelsLinkedToken(JsonRpcEncoding encoding)
+	{
+#if NET
+		if (!RuntimeFeature.IsDynamicCodeSupported)
+		{
+			Skip.Test("NativeAOT does not expose the compiler-generated linked cancellation field this race reaches.");
+			return;
+		}
+#endif
+
+		using Fixture fixture = new(encoding);
+		using CancellationTokenSource call = CancellationTokenSource.CreateLinkedTokenSource(this.TimeoutToken);
+		Task enumeration = this.EnumerateAsync(fixture.Client.GetPrefetchedAdoptedCatchUpSequenceAsync(call.Token));
+		await fixture.Service.CatchUpPaused.Task.WithCancellation(this.TimeoutToken);
+		if (fixture.Service.CatchUpLinkMissing)
+		{
+			Skip.Test("The compiler-generated linked cancellation field is not visible.");
+			return;
+		}
+
+		call.Cancel();
+		await fixture.Service.CatchUpLinkedCallback.Task.WithCancellation(this.TimeoutToken);
+		await fixture.Service.CatchUpRequestCallback.Task.WithCancellation(this.TimeoutToken);
+		await Assert.ThrowsAnyAsync<Exception>(() => enumeration.WithCancellation(this.TimeoutToken));
+		Assert.False(this.TimeoutToken.IsCancellationRequested);
+		Assert.False(fixture.Service.CatchUpCaptured!.IsCancellationRequested);
+	}
+
+	/// <summary>
 	/// A linked-token callback that waits for <see langword="finally"/> must not keep the prefetch token from being canceled.
 	/// <see langword="finally"/> waits for that prefetch token.
 	/// </summary>

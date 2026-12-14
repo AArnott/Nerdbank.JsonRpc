@@ -69,6 +69,22 @@ internal partial interface IAsyncEnumerableService
 	/// <returns>The sequence.</returns>
 	IAsyncEnumerable<int> GetPrefetchedAdoptedLinkedSequenceAsync(CancellationToken cancellationToken);
 
+	/// <summary>
+	/// Returns a prefetched sequence that links a private token with the request token and awaits that linked token
+	/// with a continuation that runs on the canceling thread.
+	/// </summary>
+	/// <param name="cancellationToken">A token to cancel production.</param>
+	/// <returns>The sequence.</returns>
+	IAsyncEnumerable<int> GetPrefetchedInlineLinkedCancelAsync(CancellationToken cancellationToken);
+
+	/// <summary>
+	/// Returns a prefetched sequence that links a private token with the request token and pauses inside
+	/// <see cref="IAsyncEnumerable{T}.GetAsyncEnumerator"/> after that link exists.
+	/// </summary>
+	/// <param name="cancellationToken">A token to cancel production.</param>
+	/// <returns>The sequence.</returns>
+	IAsyncEnumerable<int> GetPrefetchedAdoptedCatchUpSequenceAsync(CancellationToken cancellationToken);
+
 	IAsyncEnumerable<int> GetUncooperativeSequenceAsync(bool blockReadAhead, bool blockDispose, CancellationToken cancellationToken);
 
 	Task<IAsyncEnumerable<int>> GetNumbersWrappedAsync(int count, CancellationToken cancellationToken);

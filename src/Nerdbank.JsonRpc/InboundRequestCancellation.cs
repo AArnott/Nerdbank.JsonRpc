@@ -15,7 +15,7 @@ internal sealed class InboundRequestCancellation
 	private List<LinkedCancellationRegistration>? linkedRegistrations;
 	private int remaining = 1;
 	private bool enumerationArmed;
-	private bool cancelStarted;
+	private volatile bool cancelStarted;
 	private bool cancelFinished;
 	private bool disposeRequested;
 
@@ -24,6 +24,13 @@ internal sealed class InboundRequestCancellation
 
 	/// <summary>Gets the token handed to the target method.</summary>
 	internal CancellationToken Token => this.source.Token;
+
+	/// <summary>
+	/// Gets a value indicating whether <see cref="Cancel"/> has started.
+	/// The token can still be clear: a compiler-linked source is canceled first, and an iterator
+	/// waiting on that source can throw before this source's <see cref="CancellationTokenSource.Cancel()"/>.
+	/// </summary>
+	internal bool HasCancelStarted => this.cancelStarted;
 
 	/// <summary>Drops a registration added by <see cref="TryArmEnumeration"/>.</summary>
 	/// <param name="queued">The delegate previously passed to <see cref="TryArmEnumeration"/>.</param>
