@@ -945,6 +945,12 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 		}
 
 		/// <summary>Disposes the compiler-linked source this owner took from the iterator.</summary>
+		/// <remarks>
+		/// Disposal is queued. A parent token, including the token the iterator captured, cancels this
+		/// source from its own callback and does not enter <see cref="pendingCancels"/>. Disposing on the
+		/// iterator's stack waits for that parent callback, and the callback may be waiting for iterator
+		/// disposal. Returning first lets the callback finish; the queued dispose then unregisters it.
+		/// </remarks>
 		private void DisposeCompilerLinkedSource()
 		{
 			CancellationTokenSource? linked = Interlocked.Exchange(ref this.compilerLinked, null);
@@ -955,11 +961,30 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 
 			try
 			{
-				linked.Dispose();
+				ThreadPool.QueueUserWorkItem(
+					static state =>
+					{
+						try
+						{
+							((CancellationTokenSource)state!).Dispose();
+						}
+						catch (ObjectDisposedException)
+						{
+							// A callback on that source disposed it while cancellation was still unwinding.
+						}
+					},
+					linked);
 			}
-			catch (ObjectDisposedException)
+			catch (Exception ex) when (ex is NotSupportedException or OutOfMemoryException)
 			{
-				// A callback on that source disposed it while cancellation was still unwinding.
+				try
+				{
+					linked.Dispose();
+				}
+				catch (ObjectDisposedException)
+				{
+					// A callback on that source disposed it while cancellation was still unwinding.
+				}
 			}
 		}
 
