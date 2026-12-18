@@ -25,4 +25,28 @@ internal struct DispatchRequest
 
 	/// <summary>Gets or sets the process-local identifier used to correlate dispatch diagnostics.</summary>
 	internal long DiagnosticOperationId { get; set; }
+
+	/// <summary>
+	/// Gets a value indicating whether this request is being canceled.
+	/// The token flag is enough once <see cref="CancellationTokenSource.Cancel()"/> has run.
+	/// <see cref="InboundRequestCancellation.HasCancelStarted"/> covers the earlier window, after
+	/// <see cref="InboundRequestCancellation.Cancel"/> has begun and before that flag is set.
+	/// </summary>
+	/// <returns><see langword="true"/> when a cancellation of this request should be reported as <see cref="JsonRpcErrorCode.RequestCancelled"/>.</returns>
+	internal readonly bool IsCancellationInProgress()
+	{
+		try
+		{
+			if (this.CancellationToken.IsCancellationRequested)
+			{
+				return true;
+			}
+		}
+		catch (ObjectDisposedException)
+		{
+			return true;
+		}
+
+		return this.RequestCancellation is { HasCancelStarted: true };
+	}
 }

@@ -640,9 +640,21 @@ public partial class AsyncEnumerableTests : TestBase
 	/// and a callback that blocks on <see langword="finally"/> still completes.
 	/// </summary>
 	/// <returns>A task representing the test.</returns>
+	/// <remarks>
+	/// The iterator reads the compiler-linked token. Without that source, disposal can observe the prefetch
+	/// flag before the link callback has canceled the token the iterator reads.
+	/// </remarks>
 	[Test]
 	public async Task PrefetchedIteratorObservesDistinctEnumerationToken()
 	{
+#if NET
+		if (!RuntimeFeature.IsDynamicCodeSupported)
+		{
+			Skip.Test("NativeAOT does not expose the compiler-generated linked cancellation field this race reaches.");
+			return;
+		}
+#endif
+
 		using CancellationTokenSource captured = new();
 		DistinctTokenIterator iterator = new();
 		IAsyncEnumerable<int> prefetched = await iterator.Produce(captured.Token).WithPrefetchAsync(1, captured.Token);
@@ -656,6 +668,45 @@ public partial class AsyncEnumerableTests : TestBase
 		Assert.False(captured.IsCancellationRequested);
 		Assert.True(iterator.SawCanceled);
 		await iterator.CallbackFinished.Task.WithCancellation(this.TimeoutToken);
+	}
+
+	/// <summary>
+	/// Canceling the token the iterator captured runs a linked callback that waits until disposal returns.
+	/// Disposal must not wait for that callback.
+	/// </summary>
+	/// <returns>A task representing the test.</returns>
+	[Test]
+	public async Task CapturedTokenCancelDoesNotBlockIteratorDisposal()
+	{
+#if NET
+		if (!RuntimeFeature.IsDynamicCodeSupported)
+		{
+			Skip.Test("NativeAOT does not expose the compiler-generated linked cancellation field this race reaches.");
+			return;
+		}
+#endif
+
+		using CancellationTokenSource captured = new();
+		CapturedCancelHoldsDisposeIterator iterator = new();
+		IAsyncEnumerable<int> prefetched = await iterator.Produce(captured.Token).WithPrefetchAsync(1, CancellationToken.None);
+		using CancellationTokenSource enumeration = CancellationTokenSource.CreateLinkedTokenSource(this.TimeoutToken);
+		IAsyncEnumerator<int> enumerator = prefetched.GetAsyncEnumerator(enumeration.Token);
+		Assert.True(await enumerator.MoveNextAsync());
+
+		Task cancel = Task.Run(() => captured.Cancel());
+		await iterator.CallbackEntered.Task.WithCancellation(this.TimeoutToken);
+		try
+		{
+			await enumerator.DisposeAsync().AsTask().WithCancellation(this.TimeoutToken);
+		}
+		finally
+		{
+			iterator.DisposeReturned.TrySetResult(true);
+		}
+
+		await cancel.WithCancellation(this.TimeoutToken);
+		Assert.False(this.TimeoutToken.IsCancellationRequested);
+		Assert.True(captured.IsCancellationRequested);
 	}
 
 	/// <summary>
@@ -768,6 +819,180 @@ public partial class AsyncEnumerableTests : TestBase
 		Assert.False(captured.IsCancellationRequested);
 		Assert.True(iterator.SawCanceled);
 		await iterator.CallbackFinished.Task.WithCancellation(this.TimeoutToken);
+	}
+
+	/// <summary>
+	/// Natural completion disposes the compiler-linked source on runtimes that still own it.
+	/// Cancel and that completion run together. Both the linked-token callback and the prefetch-token
+	/// callback must finish. Awaiting only <c>Cancel</c> returns when the worker is queued.
+	/// </summary>
+	/// <returns>A task representing the test.</returns>
+	[Test]
+	public async Task NaturalCompletionDuringLinkedCancelDoesNotHang()
+	{
+#if NET
+		if (!RuntimeFeature.IsDynamicCodeSupported)
+		{
+			Skip.Test("NativeAOT does not expose the compiler-generated linked cancellation field this race reaches.");
+			return;
+		}
+#endif
+
+		for (int i = 0; i < 20; i++)
+		{
+			using CancellationTokenSource captured = new();
+			using CancellationTokenSource enumeration = CancellationTokenSource.CreateLinkedTokenSource(this.TimeoutToken);
+			NaturalCompletionIterator iterator = new();
+			TaskCompletionSource<bool> prefetchCallback = new(TaskCreationOptions.RunContinuationsAsynchronously);
+			IAsyncEnumerable<int> prefetched = await new PrefetchTokenCallbackEnumerable(iterator.Produce(captured.Token), prefetchCallback)
+				.WithPrefetchAsync(1, enumeration.Token);
+			await using IAsyncEnumerator<int> enumerator = prefetched.GetAsyncEnumerator(enumeration.Token);
+			Assert.True(await enumerator.MoveNextAsync());
+
+			Task<bool> completing = enumerator.MoveNextAsync().AsTask();
+			await iterator.WaitingToFinish.Task.WithCancellation(this.TimeoutToken);
+
+			// Completion and cancel overlap. The callbacks are awaited afterward, with the timeout,
+			// so a worker that is only queued cannot satisfy the test, and a dropped registration cannot either.
+			Task cancel = Task.Run(enumeration.Cancel);
+			iterator.Finish.TrySetResult(true);
+			try
+			{
+				Assert.False(await completing.WithCancellation(this.TimeoutToken));
+			}
+			catch (OperationCanceledException) when (!this.TimeoutToken.IsCancellationRequested)
+			{
+				// Cancellation reached the iterator as it completed. Either order must unblock.
+			}
+
+			await cancel.WithCancellation(this.TimeoutToken);
+			await prefetchCallback.Task.WithCancellation(this.TimeoutToken);
+			await iterator.LinkedCallbackEntered.Task.WithCancellation(this.TimeoutToken);
+			Assert.False(this.TimeoutToken.IsCancellationRequested);
+			Assert.False(captured.IsCancellationRequested);
+		}
+	}
+
+	/// <summary>
+	/// A <see cref="IAsyncEnumerable{T}.GetAsyncEnumerator"/> that blocks on its token must still observe cancellation.
+	/// Gating that cancel on the enumerator call returning deadlocks this test.
+	/// </summary>
+	/// <returns>A task representing the test.</returns>
+	[Test]
+	public async Task CanceledPrefetchUnblocksBlockingEnumeratorStartup()
+	{
+		using CancellationTokenSource caller = CancellationTokenSource.CreateLinkedTokenSource(this.TimeoutToken);
+		BlockingStartupEnumerable iterator = new();
+
+		// The blocking wait runs on its own thread so it does not occupy the pool worker that delivers cancellation.
+		Task prefetch = Task.Factory.StartNew(
+			() => iterator.WithPrefetchAsync(1, caller.Token).AsTask(),
+			CancellationToken.None,
+			TaskCreationOptions.LongRunning,
+			TaskScheduler.Default).Unwrap();
+		await iterator.Blocked.Task.WithCancellation(this.TimeoutToken);
+		caller.Cancel();
+		await Assert.ThrowsAsync<OperationCanceledException>(() => prefetch.WithCancellation(this.TimeoutToken));
+		Assert.False(this.TimeoutToken.IsCancellationRequested);
+	}
+
+	/// <summary>
+	/// An adopted request source is canceled directly. A callback registered on it after the compiler link
+	/// must not keep the linked token uncanceled, and the request-token callback must still finish.
+	/// </summary>
+	/// <param name="encoding">The wire encoding.</param>
+	/// <returns>A task representing the test.</returns>
+	[Test]
+	[Arguments(JsonRpcEncoding.Json)]
+	[Arguments(JsonRpcEncoding.MessagePack)]
+	public async Task AdoptedRequestCancelReachesCompilerLinkedToken(JsonRpcEncoding encoding)
+	{
+#if NET
+		if (!RuntimeFeature.IsDynamicCodeSupported)
+		{
+			Skip.Test("NativeAOT does not expose the compiler-generated linked cancellation field this race reaches.");
+			return;
+		}
+#endif
+
+		using Fixture fixture = new(encoding);
+		Task enumeration = this.EnumerateAsync(fixture.Client.GetPrefetchedAdoptedLinkedSequenceAsync(this.TimeoutToken));
+		await fixture.Service.AdoptedLinkedBlocked.Task.WithCancellation(this.TimeoutToken);
+		await fixture.SeverAsync(ConnectionLoss.ClientDisposed);
+		await fixture.Service.AdoptedLinkedFinally.Task.WithCancellation(this.TimeoutToken);
+		await fixture.Service.AdoptedLinkedCallbackFinished.Task.WithCancellation(this.TimeoutToken);
+		Assert.False(this.TimeoutToken.IsCancellationRequested);
+		Assert.True(fixture.Service.AdoptedLinkedSawCanceled);
+		Assert.False(fixture.Service.AdoptedCaptured!.IsCancellationRequested);
+		await Assert.ThrowsAnyAsync<Exception>(() => enumeration);
+		await this.AwaitCompletionAsync(fixture.ServerRpc.Completion);
+		await this.AwaitCompletionAsync(fixture.ClientRpc.Completion);
+	}
+
+	/// <summary>
+	/// Canceling the linked token resumes prefetch before the request token is flagged.
+	/// The wire error is still <see cref="JsonRpcErrorCode.RequestCancelled"/>.
+	/// </summary>
+	/// <param name="encoding">The wire encoding.</param>
+	/// <returns>A task representing the test.</returns>
+	[Test]
+	[Arguments(JsonRpcEncoding.Json)]
+	[Arguments(JsonRpcEncoding.MessagePack)]
+	public async Task LinkedCancelBeforeRequestFlagIsRequestCancelled(JsonRpcEncoding encoding)
+	{
+		using Fixture fixture = new(encoding);
+		using CancellationTokenSource call = CancellationTokenSource.CreateLinkedTokenSource(this.TimeoutToken);
+		Task enumeration = this.EnumerateAsync(fixture.Client.GetPrefetchedInlineLinkedCancelAsync(call.Token));
+		await fixture.Service.InlineBlocked.Task.WithCancellation(this.TimeoutToken);
+		call.Cancel();
+		try
+		{
+			OperationCanceledException exception = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => enumeration.WithCancellation(this.TimeoutToken));
+			RemoteInvocationException remote = Assert.IsType<RemoteInvocationException>(exception.InnerException);
+			Assert.Equal(JsonRpcErrorCode.RequestCancelled, remote.ErrorDetails.Code);
+			Assert.False(fixture.Service.InlineCaptured!.IsCancellationRequested);
+		}
+		finally
+		{
+			fixture.Service.InlineRelease.TrySetResult(true);
+		}
+	}
+
+	/// <summary>
+	/// Request cancellation is queued while <see cref="IAsyncEnumerable{T}.GetAsyncEnumerator"/> is still paused
+	/// after the compiler link exists. Publication then has to cancel that linked source itself.
+	/// </summary>
+	/// <param name="encoding">The wire encoding.</param>
+	/// <returns>A task representing the test.</returns>
+	[Test]
+	[Arguments(JsonRpcEncoding.Json)]
+	[Arguments(JsonRpcEncoding.MessagePack)]
+	public async Task AdoptedRequestCatchUpCancelsLinkedToken(JsonRpcEncoding encoding)
+	{
+#if NET
+		if (!RuntimeFeature.IsDynamicCodeSupported)
+		{
+			Skip.Test("NativeAOT does not expose the compiler-generated linked cancellation field this race reaches.");
+			return;
+		}
+#endif
+
+		using Fixture fixture = new(encoding);
+		using CancellationTokenSource call = CancellationTokenSource.CreateLinkedTokenSource(this.TimeoutToken);
+		Task enumeration = this.EnumerateAsync(fixture.Client.GetPrefetchedAdoptedCatchUpSequenceAsync(call.Token));
+		await fixture.Service.CatchUpPaused.Task.WithCancellation(this.TimeoutToken);
+		if (fixture.Service.CatchUpLinkMissing)
+		{
+			Skip.Test("The compiler-generated linked cancellation field is not visible.");
+			return;
+		}
+
+		call.Cancel();
+		await fixture.Service.CatchUpLinkedCallback.Task.WithCancellation(this.TimeoutToken);
+		await fixture.Service.CatchUpRequestCallback.Task.WithCancellation(this.TimeoutToken);
+		await Assert.ThrowsAnyAsync<Exception>(() => enumeration.WithCancellation(this.TimeoutToken));
+		Assert.False(this.TimeoutToken.IsCancellationRequested);
+		Assert.False(fixture.Service.CatchUpCaptured!.IsCancellationRequested);
 	}
 
 	/// <summary>
@@ -1183,6 +1408,33 @@ public partial class AsyncEnumerableTests : TestBase
 				Volatile.Write(ref this.sawCanceled, cancellationToken.IsCancellationRequested ? 1 : 0);
 				this.Disposed.TrySetResult(true);
 			}
+		}
+	}
+
+	/// <summary>
+	/// A callback on the compiler-linked token waits until enumerator disposal has returned.
+	/// </summary>
+	private sealed class CapturedCancelHoldsDisposeIterator
+	{
+		internal TaskCompletionSource<bool> CallbackEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+		internal TaskCompletionSource<bool> DisposeReturned { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+		public IAsyncEnumerable<int> Produce(CancellationToken captured) => this.Run(captured);
+
+		private async IAsyncEnumerable<int> Run([EnumeratorCancellation] CancellationToken cancellationToken)
+		{
+			cancellationToken.Register(
+				static state =>
+				{
+					CapturedCancelHoldsDisposeIterator iterator = (CapturedCancelHoldsDisposeIterator)state!;
+					iterator.CallbackEntered.TrySetResult(true);
+#pragma warning disable VSTHRD002 // The callback waits until disposal has returned; that is the hazard under test.
+					iterator.DisposeReturned.Task.GetAwaiter().GetResult();
+#pragma warning restore VSTHRD002
+				},
+				this);
+			yield return 1;
 		}
 	}
 
@@ -1757,6 +2009,63 @@ public partial class AsyncEnumerableTests : TestBase
 				owner.EnumeratorDisposed = true;
 				return default;
 			}
+		}
+	}
+
+	/// <summary>
+	/// Yields one value, then waits to finish, while a linked-token callback records that it ran.
+	/// </summary>
+	private sealed class NaturalCompletionIterator
+	{
+		internal TaskCompletionSource<bool> WaitingToFinish { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+		internal TaskCompletionSource<bool> Finish { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+		internal TaskCompletionSource<bool> LinkedCallbackEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+		public IAsyncEnumerable<int> Produce(CancellationToken captured) => new Enumerable(this, captured);
+
+		private async IAsyncEnumerable<int> Run([EnumeratorCancellation] CancellationToken cancellationToken)
+		{
+			cancellationToken.Register(
+				static state => ((NaturalCompletionIterator)state!).LinkedCallbackEntered.TrySetResult(true),
+				this);
+			yield return 1;
+			this.WaitingToFinish.TrySetResult(true);
+			await this.Finish.Task.ConfigureAwait(false);
+		}
+
+		private sealed class Enumerable(NaturalCompletionIterator owner, CancellationToken captured) : IAsyncEnumerable<int>
+		{
+			public IAsyncEnumerator<int> GetAsyncEnumerator(CancellationToken cancellationToken = default)
+				=> owner.Run(captured).GetAsyncEnumerator(cancellationToken);
+		}
+	}
+
+	/// <summary>Registers a callback on the token prefetch passes into <see cref="IAsyncEnumerable{T}.GetAsyncEnumerator"/>.</summary>
+	private sealed class PrefetchTokenCallbackEnumerable(IAsyncEnumerable<int> inner, TaskCompletionSource<bool> callback) : IAsyncEnumerable<int>
+	{
+		public IAsyncEnumerator<int> GetAsyncEnumerator(CancellationToken cancellationToken = default)
+		{
+			if (cancellationToken.CanBeCanceled)
+			{
+				cancellationToken.Register(static state => ((TaskCompletionSource<bool>)state!).TrySetResult(true), callback);
+			}
+
+			return inner.GetAsyncEnumerator(cancellationToken);
+		}
+	}
+
+	/// <summary>Blocks inside <see cref="IAsyncEnumerable{T}.GetAsyncEnumerator"/> until its token is canceled.</summary>
+	private sealed class BlockingStartupEnumerable : IAsyncEnumerable<int>
+	{
+		internal TaskCompletionSource<bool> Blocked { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+		public IAsyncEnumerator<int> GetAsyncEnumerator(CancellationToken cancellationToken = default)
+		{
+			this.Blocked.TrySetResult(true);
+			cancellationToken.WaitHandle.WaitOne();
+			throw new OperationCanceledException(cancellationToken);
 		}
 	}
 

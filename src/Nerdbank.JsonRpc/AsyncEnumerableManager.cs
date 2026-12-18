@@ -639,7 +639,7 @@ internal sealed class AsyncEnumerableManager(JsonRpc owner) : IDisposable
 
 			return new DispatchResponse { Response = id is RequestId resultId ? new JsonRpcResult { Id = resultId, Result = result } : null };
 		}
-		catch (OperationCanceledException ex) when (dispatch.CancellationToken.IsCancellationRequested)
+		catch (OperationCanceledException ex) when (dispatch.IsCancellationInProgress())
 		{
 			owner.LogApplicationError(ex, dispatch);
 			return new DispatchResponse
