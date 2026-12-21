@@ -277,6 +277,7 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 		private readonly InboundRequestCancellation? lease;
 		private readonly bool ownsSource;
 		private readonly object gate = new();
+		private Action? beforeRequestCancel;
 		private CancellationTokenSource? compilerLinked;
 		private RegisteredWaitHandle? waitRegistration;
 		private TaskCompletionSource<bool>? signaled;
@@ -306,7 +307,12 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 		/// <summary>Cancels and releases an existing request source instead of a private one.</summary>
 		/// <param name="lease">The request lease. The caller has already armed it.</param>
 		/// <returns>The cancellation owner.</returns>
-		internal static OwnedCancellation Adopt(InboundRequestCancellation lease) => new(lease.Source, lease, ownsSource: false);
+		internal static OwnedCancellation Adopt(InboundRequestCancellation lease)
+		{
+			OwnedCancellation owner = new(lease.Source, lease, ownsSource: false);
+			owner.AttachToRequestCancel();
+			return owner;
+		}
 
 		/// <summary>Queues cancellation so the caller's stack, including connection shutdown, is not blocked by iterator callbacks.</summary>
 		internal void CancelFromLinkedToken()
@@ -352,31 +358,24 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 				return;
 			}
 
-			bool queueCatchUp;
+			bool catchUp;
 			lock (this.gate)
 			{
 				Volatile.Write(ref this.compilerLinked, linked);
 
-				// Cancellation may already be queued or finished from inside GetAsyncEnumerator, before this
-				// source was visible. Catch up off this stack: a callback waiting for finally would deadlock
-				// prefetch if it ran here, because disposal has not started.
-				queueCatchUp = this.cancelScheduled || this.IsCanceled();
-				if (queueCatchUp)
+				// Cancellation may already be in progress from inside GetAsyncEnumerator, before this source
+				// was visible. The wait handle is signaled before that cancellation runs its callbacks, so
+				// prefetch can dispose the iterator — and the iterator disposes this linked source — before
+				// those callbacks cancel it. Signal it here, before that dispose. The linked callbacks run on
+				// their own thread and may block until finally; this stack only waits for the flag.
+				catchUp = this.cancelScheduled || this.IsCanceled();
+				if (catchUp)
 				{
 					this.pendingCancels++;
 				}
 			}
 
-			if (!queueCatchUp)
-			{
-				return;
-			}
-
-			try
-			{
-				ThreadPool.QueueUserWorkItem(static state => ((OwnedCancellation)state!).CancelLinkedCatchUp(), this);
-			}
-			catch (NotSupportedException)
+			if (catchUp)
 			{
 				this.CancelLinkedCatchUp();
 			}
@@ -546,8 +545,8 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 		}
 
 		/// <summary>
-		/// Cancels a compiler-linked source discovered after cancellation was already queued.
-		/// Runs off the prefetch stack so a callback can block on disposal.
+		/// Cancels a compiler-linked source discovered after cancellation of <see cref="source"/> has already begun.
+		/// Linked callbacks run off this stack, so one of them can block until disposal.
 		/// </summary>
 		private void CancelLinkedCatchUp()
 		{
@@ -823,6 +822,24 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			}
 		}
 
+		/// <summary>
+		/// Cancels the compiler-linked token before an adopted request source runs its own callbacks.
+		/// </summary>
+		private void AttachToRequestCancel()
+		{
+			if (this.lease is null)
+			{
+				return;
+			}
+
+			// Keep this instance. A second method-group conversion is not guaranteed to match it in the list.
+			this.beforeRequestCancel = this.SignalLinkedBeforeRequestCallbacks;
+			this.lease.AttachBeforeCancel(this.beforeRequestCancel);
+		}
+
+		/// <summary>Entry point for <see cref="InboundRequestCancellation.AttachBeforeCancel"/>.</summary>
+		private void SignalLinkedBeforeRequestCallbacks() => this.SignalCompilerLinkedToken();
+
 		private void DisposeSource()
 		{
 			this.TakeWaitRegistration()?.Unregister(null);
@@ -836,6 +853,12 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			flag?.Dispose();
 			if (this.lease is not null)
 			{
+				if (this.beforeRequestCancel is not null)
+				{
+					this.lease.DetachBeforeCancel(this.beforeRequestCancel);
+					this.beforeRequestCancel = null;
+				}
+
 				this.lease.Release();
 			}
 			else if (this.ownsSource)
