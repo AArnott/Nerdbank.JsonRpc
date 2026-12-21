@@ -862,7 +862,7 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 				try
 				{
 #pragma warning disable VSTHRD103 // Cancel is synchronous so callbacks are snapshotted before iterator disposal.
-					this.linked.Cancel();
+					CompilerLinkedCancellation.Cancel(this.linked);
 #pragma warning restore VSTHRD103
 				}
 				catch (Exception ex) when (ex is ObjectDisposedException or AggregateException)

@@ -665,14 +665,6 @@ public partial class AsyncEnumerableTests : TestBase
 	[Test]
 	public async Task PrefetchDisposalObservesCompilerLinkedTokenDespiteEarlierCallback()
 	{
-#if NET
-		if (!RuntimeFeature.IsDynamicCodeSupported)
-		{
-			Skip.Test("NativeAOT does not expose the compiler-generated linked cancellation field this race reaches.");
-			return;
-		}
-#endif
-
 		using CancellationTokenSource captured = new();
 		LinkedTokenRaceIterator iterator = new();
 		IAsyncEnumerable<int> prefetched = await iterator.Produce(captured.Token).WithPrefetchAsync(1, captured.Token);
@@ -709,14 +701,6 @@ public partial class AsyncEnumerableTests : TestBase
 	[Arguments(JsonRpcEncoding.MessagePack)]
 	public async Task PrefetchedArgumentObservesCompilerLinkedToken(JsonRpcEncoding encoding)
 	{
-#if NET
-		if (!RuntimeFeature.IsDynamicCodeSupported)
-		{
-			Skip.Test("NativeAOT does not expose the compiler-generated linked cancellation field this race reaches.");
-			return;
-		}
-#endif
-
 		using Fixture fixture = new(encoding);
 		using CancellationTokenSource captured = new();
 		using CancellationTokenSource call = CancellationTokenSource.CreateLinkedTokenSource(this.TimeoutToken);
@@ -751,14 +735,6 @@ public partial class AsyncEnumerableTests : TestBase
 	[Test]
 	public async Task PrefetchCatchUpCancellationDoesNotDeadlock()
 	{
-#if NET
-		if (!RuntimeFeature.IsDynamicCodeSupported)
-		{
-			Skip.Test("NativeAOT does not expose the compiler-generated linked cancellation field this race reaches.");
-			return;
-		}
-#endif
-
 		using CancellationTokenSource captured = new();
 		using CancellationTokenSource caller = new();
 		LinkedCatchUpIterator iterator = new();
@@ -778,14 +754,6 @@ public partial class AsyncEnumerableTests : TestBase
 	[Test]
 	public async Task PrefetchCancelSurvivesLinkedCallbackWaitingForOriginalToken()
 	{
-#if NET
-		if (!RuntimeFeature.IsDynamicCodeSupported)
-		{
-			Skip.Test("NativeAOT does not expose the compiler-generated linked cancellation field this race reaches.");
-			return;
-		}
-#endif
-
 		using CancellationTokenSource captured = new();
 		LinkedCallbackWaitsForOriginalTokenIterator iterator = new();
 		IAsyncEnumerable<int> prefetched = await iterator.Produce(captured.Token).WithPrefetchAsync(1, captured.Token);
@@ -813,14 +781,6 @@ public partial class AsyncEnumerableTests : TestBase
 	[Arguments(JsonRpcEncoding.MessagePack)]
 	public async Task PrefetchedArgumentCancelSurvivesLinkedCallbackWaitingForOriginalToken(JsonRpcEncoding encoding)
 	{
-#if NET
-		if (!RuntimeFeature.IsDynamicCodeSupported)
-		{
-			Skip.Test("NativeAOT does not expose the compiler-generated linked cancellation field this race reaches.");
-			return;
-		}
-#endif
-
 		using Fixture fixture = new(encoding);
 		using CancellationTokenSource captured = new();
 		using CancellationTokenSource call = CancellationTokenSource.CreateLinkedTokenSource(this.TimeoutToken);
@@ -846,14 +806,6 @@ public partial class AsyncEnumerableTests : TestBase
 	[Test]
 	public async Task DisposedLinkedSourceDoesNotWaitOnPrefetchToken()
 	{
-#if NET
-		if (!RuntimeFeature.IsDynamicCodeSupported)
-		{
-			Skip.Test("NativeAOT does not expose the compiler-generated linked cancellation field this race reaches.");
-			return;
-		}
-#endif
-
 		using CancellationTokenSource captured = new();
 		DisposedLinkedSourceIterator iterator = new();
 		IAsyncEnumerable<int> prefetched = await iterator.Produce(captured.Token).WithPrefetchAsync(1, captured.Token);
@@ -890,14 +842,6 @@ public partial class AsyncEnumerableTests : TestBase
 	[Arguments(JsonRpcEncoding.MessagePack)]
 	public async Task PrefetchedArgumentDoesNotWaitOnPrefetchTokenAfterLinkedSourceDisposal(JsonRpcEncoding encoding)
 	{
-#if NET
-		if (!RuntimeFeature.IsDynamicCodeSupported)
-		{
-			Skip.Test("NativeAOT does not expose the compiler-generated linked cancellation field this race reaches.");
-			return;
-		}
-#endif
-
 		using Fixture fixture = new(encoding);
 		using CancellationTokenSource captured = new();
 		using CancellationTokenSource call = CancellationTokenSource.CreateLinkedTokenSource(this.TimeoutToken);
@@ -932,14 +876,6 @@ public partial class AsyncEnumerableTests : TestBase
 	[Test]
 	public async Task LinkedCallbackCanReadPrefetchTokenAfterIteratorDisposal()
 	{
-#if NET
-		if (!RuntimeFeature.IsDynamicCodeSupported)
-		{
-			Skip.Test("NativeAOT does not expose the compiler-generated linked cancellation field this race reaches.");
-			return;
-		}
-#endif
-
 		using CancellationTokenSource captured = new();
 		LinkedCallbackReadsPrefetchTokenIterator iterator = new();
 		IAsyncEnumerable<int> prefetched = await iterator.Produce(captured.Token).WithPrefetchAsync(1, captured.Token);
@@ -969,14 +905,6 @@ public partial class AsyncEnumerableTests : TestBase
 	[Arguments(JsonRpcEncoding.MessagePack)]
 	public async Task PrefetchedArgumentLinkedCallbackCanReadPrefetchTokenAfterDisposal(JsonRpcEncoding encoding)
 	{
-#if NET
-		if (!RuntimeFeature.IsDynamicCodeSupported)
-		{
-			Skip.Test("NativeAOT does not expose the compiler-generated linked cancellation field this race reaches.");
-			return;
-		}
-#endif
-
 		using Fixture fixture = new(encoding);
 		using CancellationTokenSource captured = new();
 		using CancellationTokenSource call = CancellationTokenSource.CreateLinkedTokenSource(this.TimeoutToken);
