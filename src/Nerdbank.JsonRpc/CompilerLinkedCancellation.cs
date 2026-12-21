@@ -192,6 +192,7 @@ internal static class CompilerLinkedCancellation
 			{
 				IsBackground = true,
 			};
+			batch.Track(thread);
 			thread.Start(batch);
 		}
 		catch (Exception ex) when (ex is NotSupportedException or OutOfMemoryException or ThreadStartException)
@@ -322,6 +323,7 @@ internal static class CompilerLinkedCancellation
 		private readonly ManualResetEvent finished;
 		private readonly object gate = new();
 		private readonly Queue<CallbackInvocation> pending = new();
+		private readonly List<Thread> workers = new();
 		private List<Exception>? exceptions;
 		private int remaining;
 
@@ -329,6 +331,16 @@ internal static class CompilerLinkedCancellation
 		{
 			this.remaining = remaining;
 			this.finished = new ManualResetEvent(remaining == 0);
+		}
+
+		/// <summary>Records a worker so the event can be disposed after that worker has left <see cref="RunOne"/>.</summary>
+		/// <param name="worker">The thread that will run one callback.</param>
+		internal void Track(Thread worker)
+		{
+			lock (this.gate)
+			{
+				this.workers.Add(worker);
+			}
 		}
 
 		internal CallbackBatch Add(CallbackInvocation callback)
@@ -370,7 +382,33 @@ internal static class CompilerLinkedCancellation
 			}
 		}
 
-		internal void Wait() => this.finished.WaitOne();
+		internal void Wait()
+		{
+			this.finished.WaitOne();
+			try
+			{
+				Thread[] workers;
+				lock (this.gate)
+				{
+					workers = this.workers.ToArray();
+				}
+
+				// Join after the event is signaled so Set has returned and no worker still touches the handle.
+				foreach (Thread worker in workers)
+				{
+					if (worker == Thread.CurrentThread || (worker.ThreadState & ThreadState.Unstarted) != 0)
+					{
+						continue;
+					}
+
+					worker.Join();
+				}
+			}
+			finally
+			{
+				this.finished.Dispose();
+			}
+		}
 
 		internal void ThrowIfFailed()
 		{

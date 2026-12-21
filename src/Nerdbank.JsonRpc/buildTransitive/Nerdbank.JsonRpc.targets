@@ -13,6 +13,7 @@
     <ParameterGroup>
       <Assemblies ParameterType="Microsoft.Build.Framework.ITaskItem[]" Required="true" />
       <DescriptorPath ParameterType="System.String" Required="true" />
+      <MetadataAssemblyPath ParameterType="System.String" Required="false" />
     </ParameterGroup>
     <Task>
       <Using Namespace="System" />
@@ -22,8 +23,19 @@
       <Using Namespace="System.Reflection" />
       <Using Namespace="System.Text" />
       <Code Type="Fragment" Language="cs"><![CDATA[
-string runtimeDir = Path.GetDirectoryName(typeof(object).Assembly.Location);
-Assembly metadataAssembly = Assembly.LoadFrom(Path.Combine(runtimeDir, "System.Reflection.Metadata.dll"));
+string metadataPath = ResolveMetadataAssembly(MetadataAssemblyPath);
+string metadataDirectory = Path.GetDirectoryName(metadataPath);
+ResolveEventHandler resolver = (sender, args) =>
+{
+    string simpleName = new AssemblyName(args.Name).Name;
+    string candidate = Path.Combine(metadataDirectory, simpleName + ".dll");
+    return File.Exists(candidate) ? Assembly.LoadFrom(candidate) : null;
+};
+AppDomain.CurrentDomain.AssemblyResolve += resolver;
+Assembly metadataAssembly;
+try
+{
+metadataAssembly = Assembly.LoadFrom(metadataPath);
 Type peReaderType = metadataAssembly.GetType("System.Reflection.PortableExecutable.PEReader", throwOnError: true);
 Type metadataReaderType = metadataAssembly.GetType("System.Reflection.Metadata.MetadataReader", throwOnError: true);
 Type extensions = metadataAssembly.GetType("System.Reflection.Metadata.PEReaderExtensions", throwOnError: true);
@@ -115,7 +127,7 @@ foreach (var assembly in Assemblies)
     xml.Append("  <assembly fullname=\"").Append(Escape(Path.GetFileNameWithoutExtension(path))).AppendLine("\">");
     foreach (string typeName in types)
     {
-        xml.Append("    <type fullname=\"").Append(Escape(typeName)).AppendLine("\" preserve=\"nothing\">");
+        xml.Append("    <type fullname=\"").Append(Escape(typeName)).AppendLine("\" required=\"false\" preserve=\"nothing\">");
         xml.AppendLine("      <field name=\"&lt;&gt;x__combinedTokens\" />");
         xml.AppendLine("    </type>");
     }
@@ -125,6 +137,11 @@ foreach (var assembly in Assemblies)
 
 xml.AppendLine("</linker>");
 File.WriteAllText(DescriptorPath, xml.ToString());
+}
+finally
+{
+    AppDomain.CurrentDomain.AssemblyResolve -= resolver;
+}
 
 string GetMetadataTypeName(Type readerType, object reader, object typeHandle)
 {
@@ -147,6 +164,30 @@ string Escape(string value)
 {
     return value.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;").Replace("\"", "&quot;");
 }
+
+string ResolveMetadataAssembly(string suppliedPath)
+{
+    // CoreCLR MSBuild keeps System.Reflection.Metadata next to System.Private.CoreLib.
+    // Visual Studio MSBuild.exe does not: its runtime directory is the .NET Framework install.
+    string runtimeDirectory = Path.GetDirectoryName(typeof(object).Assembly.Location);
+    if (!string.IsNullOrEmpty(runtimeDirectory))
+    {
+        string runtimeCopy = Path.Combine(runtimeDirectory, "System.Reflection.Metadata.dll");
+        if (File.Exists(runtimeCopy))
+        {
+            return runtimeCopy;
+        }
+    }
+
+    if (!string.IsNullOrEmpty(suppliedPath) && File.Exists(suppliedPath))
+    {
+        return suppliedPath;
+    }
+
+    throw new FileNotFoundException(
+        "System.Reflection.Metadata.dll was not found next to the MSBuild runtime or in the .NET SDK.",
+        suppliedPath);
+}
 ]]></Code>
     </Task>
   </UsingTask>
@@ -160,9 +201,13 @@ string Escape(string value)
     </ItemGroup>
     <PropertyGroup>
       <_NerdbankJsonRpcCombinedTokensDescriptor>$(IntermediateOutputPath)Nerdbank.JsonRpc.CombinedTokens.xml</_NerdbankJsonRpcCombinedTokensDescriptor>
+      <!-- Desktop MSBuild cannot load the shared-framework copy. The SDK ships a net472 build beside its tasks. -->
+      <_NerdbankJsonRpcMetadataAssembly>$([System.IO.Path]::Combine('$(MSBuildSDKsPath)', 'Microsoft.NET.Sdk', 'tools', 'net472', 'System.Reflection.Metadata.dll'))</_NerdbankJsonRpcMetadataAssembly>
+      <_NerdbankJsonRpcMetadataAssembly Condition="!Exists('$(_NerdbankJsonRpcMetadataAssembly)')">$([System.IO.Path]::Combine('$(MSBuildToolsPath)', 'Sdks', 'Microsoft.NET.Sdk', 'tools', 'net472', 'System.Reflection.Metadata.dll'))</_NerdbankJsonRpcMetadataAssembly>
     </PropertyGroup>
     <NerdbankJsonRpcCollectCombinedCancellationTypes Assemblies="@(_NerdbankJsonRpcTrimAssembly)"
-                                                     DescriptorPath="$(_NerdbankJsonRpcCombinedTokensDescriptor)" />
+                                                     DescriptorPath="$(_NerdbankJsonRpcCombinedTokensDescriptor)"
+                                                     MetadataAssemblyPath="$(_NerdbankJsonRpcMetadataAssembly)" />
     <ItemGroup>
       <TrimmerRootDescriptor Include="$(_NerdbankJsonRpcCombinedTokensDescriptor)" />
     </ItemGroup>
