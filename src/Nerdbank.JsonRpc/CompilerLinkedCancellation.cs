@@ -3,6 +3,7 @@
 
 #if !NET || NETFRAMEWORK
 using System.Reflection;
+using System.Reflection.Emit;
 #endif
 
 namespace Nerdbank.JsonRpc;
@@ -17,6 +18,10 @@ internal static class CompilerLinkedCancellation
 	private const int NotCanceledState = 1;
 	private const int NotifyingState = 2;
 	private const int NotifyingCompleteState = 3;
+
+	private static CompareExchangeState? compareExchangeState;
+
+	private delegate int CompareExchangeState(CancellationTokenSource source, int value, int comparand);
 
 	private static bool UseConcurrentCallbacks =>
 #if NETFRAMEWORK
@@ -58,62 +63,140 @@ internal static class CompilerLinkedCancellation
 	/// <returns><see langword="true"/> when this path canceled the source.</returns>
 	private static bool TryCancelWithoutBlockingCallbacks(CancellationTokenSource linked)
 	{
-		bool markedCanceled = false;
+		FieldInfo? stateField = GetField(linked, "_state", "m_state");
+		FieldInfo? listsField = GetField(linked, "_registeredCallbacksLists", "m_registeredCallbacksLists");
+		FieldInfo? kernelField = GetField(linked, "_kernelEvent", "m_kernelEvent");
+		CompareExchangeState? exchange = GetCompareExchange(stateField);
+		if (stateField is null || listsField is null || kernelField is null || exchange is null)
+		{
+			return false;
+		}
+
+		if (linked.IsCancellationRequested)
+		{
+			return true;
+		}
+
+		// Force the wait handle into existence so disposal waiters observe the flag.
+		_ = linked.Token.WaitHandle;
+
+		// Share the runtime's cancellation claim. A plain write can race the parent token
+		// and dispatch the same registration twice.
+		if (exchange(linked, NotifyingState, NotCanceledState) != NotCanceledState)
+		{
+			return true;
+		}
+
+		// Claim the registrations before the flag is visible. Disposal waits on that flag
+		// and can otherwise clear the list before these callbacks are copied.
+		bool signaled = false;
 		try
 		{
-			FieldInfo? stateField = GetField(linked, "_state", "m_state");
-			FieldInfo? listsField = GetField(linked, "_registeredCallbacksLists", "m_registeredCallbacksLists");
-			FieldInfo? kernelField = GetField(linked, "_kernelEvent", "m_kernelEvent");
-			if (stateField is null || listsField is null || kernelField is null)
-			{
-				return false;
-			}
-
-			if (linked.IsCancellationRequested)
-			{
-				return true;
-			}
-
-			// Force the wait handle into existence so disposal waiters observe the flag.
-			_ = linked.Token.WaitHandle;
-
-			int currentState = (int)stateField.GetValue(linked)!;
-			if (currentState != NotCanceledState)
-			{
-				return true;
-			}
-
-			// Once this source is marked canceled, falling back to Cancel() would skip callbacks.
-			stateField.SetValue(linked, NotifyingState);
-			markedCanceled = true;
-			if (kernelField.GetValue(linked) is ManualResetEvent kernel)
-			{
-				kernel.Set();
-			}
-
 			List<CallbackInvocation> callbacks = SnapshotCallbacks(listsField.GetValue(linked));
 			listsField.SetValue(linked, null);
+			Signal(kernelField, linked);
+			signaled = true;
 
 			if (callbacks.Count == 0)
 			{
-				stateField.SetValue(linked, NotifyingCompleteState);
 				return true;
 			}
 
 			CallbackBatch batch = new(callbacks.Count);
 			foreach (CallbackInvocation callback in callbacks)
 			{
-				ThreadPool.QueueUserWorkItem(static state => ((CallbackBatch)state!).RunOne(), batch.Add(callback));
+				batch.Add(callback);
+				StartCallbackThread(batch);
 			}
 
 			batch.Wait();
-			stateField.SetValue(linked, NotifyingCompleteState);
 			batch.ThrowIfFailed();
 			return true;
 		}
-		catch (Exception ex) when (ex is not AggregateException)
+		finally
 		{
-			return markedCanceled || linked.IsCancellationRequested;
+			if (!signaled)
+			{
+				Signal(kernelField, linked);
+			}
+
+			stateField.SetValue(linked, NotifyingCompleteState);
+		}
+	}
+
+	/// <summary>Sets the cancellation wait handle so disposal can observe the flag.</summary>
+	/// <param name="kernelField">The field that stores the wait handle.</param>
+	/// <param name="linked">The source being canceled.</param>
+	private static void Signal(FieldInfo kernelField, CancellationTokenSource linked)
+	{
+		if (kernelField.GetValue(linked) is ManualResetEvent kernel)
+		{
+			kernel.Set();
+		}
+	}
+
+	/// <summary>
+	/// Builds an atomic state transition for the runtime cancellation field.
+	/// </summary>
+	/// <param name="stateField">The cancellation state field, if reflection found it.</param>
+	/// <returns>The transition, or <see langword="null"/> when the field cannot be updated atomically.</returns>
+	private static CompareExchangeState? GetCompareExchange(FieldInfo? stateField)
+	{
+		if (stateField is null)
+		{
+			return null;
+		}
+
+		CompareExchangeState? existing = Volatile.Read(ref compareExchangeState);
+		if (existing is not null)
+		{
+			return existing;
+		}
+
+		try
+		{
+			DynamicMethod method = new(
+				"CompareExchangeCancellationState",
+				typeof(int),
+				new[] { typeof(CancellationTokenSource), typeof(int), typeof(int) },
+				typeof(CancellationTokenSource).Module,
+				skipVisibility: true);
+			ILGenerator il = method.GetILGenerator();
+			il.Emit(OpCodes.Ldarg_0);
+			il.Emit(OpCodes.Ldflda, stateField);
+			il.Emit(OpCodes.Ldarg_1);
+			il.Emit(OpCodes.Ldarg_2);
+			il.Emit(OpCodes.Call, typeof(Interlocked).GetMethod(nameof(Interlocked.CompareExchange), new[] { typeof(int).MakeByRefType(), typeof(int), typeof(int) })!);
+			il.Emit(OpCodes.Ret);
+			CompareExchangeState created = (CompareExchangeState)method.CreateDelegate(typeof(CompareExchangeState));
+			return Interlocked.CompareExchange(ref compareExchangeState, created, null) ?? created;
+		}
+		catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or MemberAccessException or NotSupportedException)
+		{
+			return null;
+		}
+	}
+
+	/// <summary>
+	/// Runs one claimed callback off the thread pool.
+	/// </summary>
+	/// <param name="batch">The callback batch to execute.</param>
+	/// <remarks>
+	/// A callback may block until the iterator resumes, and that resume needs a pool thread.
+	/// </remarks>
+	private static void StartCallbackThread(CallbackBatch batch)
+	{
+		try
+		{
+			Thread thread = new(static state => ((CallbackBatch)state!).RunOne())
+			{
+				IsBackground = true,
+			};
+			thread.Start(batch);
+		}
+		catch (Exception ex) when (ex is NotSupportedException or OutOfMemoryException or ThreadStartException)
+		{
+			batch.RunOne();
 		}
 	}
 
