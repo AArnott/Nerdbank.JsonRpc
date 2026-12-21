@@ -1,0 +1,32 @@
+<Project>
+  <!--
+    NativeAOT and trimmed apps otherwise remove the C# compiler's <>x__combinedTokens field.
+    Prefetch uses that field to cancel the token an async iterator actually observes.
+  -->
+  <Target Name="NerdbankJsonRpcPreserveCombinedCancellationTokens"
+          BeforeTargets="PrepareForILLink"
+          Condition="'$(PublishAot)' == 'true' or '$(PublishTrimmed)' == 'true' or '$(NativeAOT)' == 'true'">
+    <PropertyGroup>
+      <!-- Async methods share the compiler's d__ suffix, so a missing field on those types is expected. -->
+      <NoWarn>$(NoWarn);IL2012</NoWarn>
+    </PropertyGroup>
+    <ItemGroup>
+      <_NerdbankJsonRpcTrimAssembly Include="@(ManagedAssemblyToLink->'%(Filename)')" />
+      <_NerdbankJsonRpcTrimAssembly Include="$(AssemblyName)" Condition="'$(AssemblyName)' != ''" />
+      <_NerdbankJsonRpcTrimAssembly Remove="System.*" />
+      <_NerdbankJsonRpcTrimAssembly Remove="Microsoft.*" />
+      <_NerdbankJsonRpcTrimAssembly Remove="mscorlib" />
+      <_NerdbankJsonRpcTrimAssembly Remove="netstandard" />
+      <_NerdbankJsonRpcTrimAssembly Remove="WindowsBase" />
+    </ItemGroup>
+    <PropertyGroup>
+      <_NerdbankJsonRpcCombinedTokensDescriptor>$(IntermediateOutputPath)Nerdbank.JsonRpc.CombinedTokens.xml</_NerdbankJsonRpcCombinedTokensDescriptor>
+    </PropertyGroup>
+    <WriteLinesToFile File="$(_NerdbankJsonRpcCombinedTokensDescriptor)" Lines="&lt;linker&gt;" Overwrite="true" Encoding="UTF-8" />
+    <WriteLinesToFile File="$(_NerdbankJsonRpcCombinedTokensDescriptor)" Lines="@(_NerdbankJsonRpcTrimAssembly->'  &lt;assembly fullname=&quot;%(Identity)&quot;&gt;&lt;type fullname=&quot;*&amp;lt;*&amp;gt;d__*&quot; required=&quot;false&quot;&gt;&lt;field name=&quot;&amp;lt;&amp;gt;x__combinedTokens&quot; required=&quot;false&quot; /&gt;&lt;/type&gt;&lt;/assembly&gt;')" />
+    <WriteLinesToFile File="$(_NerdbankJsonRpcCombinedTokensDescriptor)" Lines="&lt;/linker&gt;" />
+    <ItemGroup>
+      <TrimmerRootDescriptor Include="$(_NerdbankJsonRpcCombinedTokensDescriptor)" />
+    </ItemGroup>
+  </Target>
+</Project>
