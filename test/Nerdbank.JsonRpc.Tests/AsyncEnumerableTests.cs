@@ -779,8 +779,9 @@ public partial class AsyncEnumerableTests : TestBase
 			Skip.Test("The runtime callback list is not visible to this test.");
 		}
 
-		// The waiter can observe the detached list in the moment before the callback installs the replacement.
-		// That attempt does not exercise the stuck field. Repeat until the callback is the side that waits.
+		// A completed cancel does not prove the waiter saw the replacement. The waiter can return on the
+		// detached null field, and the callback can still install the replacement and wait afterward.
+		// Accept an attempt only after the replacement is visible while the prefetch token is still clear.
 		for (int attempt = 0; attempt < 8; attempt++)
 		{
 			using CancellationTokenSource captured = new();
@@ -789,20 +790,58 @@ public partial class AsyncEnumerableTests : TestBase
 			Task prefetchTask = iterator.Produce(captured.Token).WithPrefetchAsync(1, prefetch.Token).AsTask();
 			await iterator.Registered.Task.WithCancellation(this.TimeoutToken);
 			prefetch.Cancel();
-			await Assert.ThrowsAnyAsync<OperationCanceledException>(() => prefetchTask.WithCancellation(this.TimeoutToken));
-			Assert.False(this.TimeoutToken.IsCancellationRequested);
-			await iterator.CallbackFinished.Task.WithCancellation(this.TimeoutToken);
-			if (!iterator.EnteredWait)
+
+			bool observedReplacement = false;
+			while (!prefetchTask.IsCompleted)
 			{
+				this.TimeoutToken.ThrowIfCancellationRequested();
+				if (iterator.ReplacedList && !iterator.PrefetchTokenCanceled)
+				{
+					observedReplacement = true;
+					break;
+				}
+
+				await Task.Yield();
+			}
+
+			if (!observedReplacement)
+			{
+				await Assert.ThrowsAnyAsync<OperationCanceledException>(() => prefetchTask.WithCancellation(this.TimeoutToken));
+				Assert.False(this.TimeoutToken.IsCancellationRequested);
 				continue;
 			}
 
-			Assert.True(iterator.ReplacedList);
+			await Assert.ThrowsAnyAsync<OperationCanceledException>(() => prefetchTask.WithCancellation(this.TimeoutToken));
+			Assert.False(this.TimeoutToken.IsCancellationRequested);
+			await iterator.CallbackFinished.Task.WithCancellation(this.TimeoutToken);
+			Assert.True(iterator.EnteredWait);
 			Assert.False(captured.IsCancellationRequested);
 			return;
 		}
 
-		Assert.Fail("The linked callback never waited on the prefetch token.");
+		Assert.Fail("The replacement list was never visible while the prefetch token was still clear.");
+	}
+
+	/// <summary>
+	/// Cancellation can start before the iterator registers a linked-token callback.
+	/// That callback may wait for the prefetch token, so an empty capture must not look like a completed handoff.
+	/// </summary>
+	/// <returns>A task representing the test.</returns>
+	[Test]
+	public async Task EmptyCaptureDoesNotDeadlockLinkedCancel()
+	{
+		using CancellationTokenSource captured = new();
+		using CancellationTokenSource prefetch = CancellationTokenSource.CreateLinkedTokenSource(this.TimeoutToken);
+		EmptyCaptureLinkedCancelIterator iterator = new();
+
+		Task prefetchTask = iterator.Produce(captured.Token).WithPrefetchAsync(1, prefetch.Token).AsTask();
+		await iterator.MoveNextStarted.Task.WithCancellation(this.TimeoutToken);
+		prefetch.Cancel();
+		iterator.AllowRegistration.TrySetResult(true);
+		await Assert.ThrowsAnyAsync<OperationCanceledException>(() => prefetchTask.WithCancellation(this.TimeoutToken));
+		Assert.False(this.TimeoutToken.IsCancellationRequested);
+		await iterator.CallbackFinished.Task.WithCancellation(this.TimeoutToken);
+		Assert.False(captured.IsCancellationRequested);
 	}
 
 	/// <summary>
@@ -1585,6 +1624,73 @@ public partial class AsyncEnumerableTests : TestBase
 	}
 
 	/// <summary>
+	/// Pauses the iterator before it registers a linked-token callback, so cancellation can capture an empty list,
+	/// then registers a callback that waits for the prefetch token.
+	/// </summary>
+	private sealed class EmptyCaptureLinkedCancelIterator
+	{
+		internal TaskCompletionSource<bool> MoveNextStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+		internal TaskCompletionSource<bool> AllowRegistration { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+		internal TaskCompletionSource<bool> CallbackFinished { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+		internal CancellationToken PrefetchToken { get; set; }
+
+		public IAsyncEnumerable<int> Produce(CancellationToken captured) => new Enumerable(this, captured);
+
+		private void Block()
+		{
+			try
+			{
+				if (!this.PrefetchToken.IsCancellationRequested)
+				{
+					this.PrefetchToken.WaitHandle.WaitOne();
+				}
+			}
+			catch (ObjectDisposedException)
+			{
+				// The prefetch source was released. The callback still has to return.
+			}
+
+			this.CallbackFinished.TrySetResult(true);
+		}
+
+		private async IAsyncEnumerable<int> Run([EnumeratorCancellation] CancellationToken cancellationToken)
+		{
+			// Pause before registering so cancellation can capture the list while it is still empty.
+			this.MoveNextStarted.TrySetResult(true);
+			await this.AllowRegistration.Task.ConfigureAwait(false);
+			cancellationToken.Register(static state => ((EmptyCaptureLinkedCancelIterator)state!).Block(), this);
+			await Task.Delay(Timeout.Infinite, cancellationToken).ConfigureAwait(false);
+			yield break;
+		}
+
+		private sealed class Enumerable(EmptyCaptureLinkedCancelIterator owner, CancellationToken captured) : IAsyncEnumerable<int>
+		{
+			public IAsyncEnumerator<int> GetAsyncEnumerator(CancellationToken cancellationToken = default)
+			{
+				owner.PrefetchToken = cancellationToken;
+				IAsyncEnumerator<int> inner = owner.Run(captured).GetAsyncEnumerator(cancellationToken);
+				Assert.NotNull(TryGetCompilerLinkedSource(inner));
+				return inner;
+			}
+
+#if NET
+			[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Test-only lookup of the C# compiler's <>x__combinedTokens field.")]
+			[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "Test-only lookup of the C# compiler's <>x__combinedTokens field.")]
+#endif
+			private static CancellationTokenSource? TryGetCompilerLinkedSource(object enumerator)
+			{
+				FieldInfo? field = enumerator.GetType().GetField(
+					"<>x__combinedTokens",
+					BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+				return field?.GetValue(enumerator) as CancellationTokenSource;
+			}
+		}
+	}
+
+	/// <summary>
 	/// Registers one linked-token callback that waits for the prefetch token, and installs a replacement callback list
 	/// as soon as cancellation detaches the original. A racing registration leaves that new list installed.
 	/// </summary>
@@ -1601,6 +1707,23 @@ public partial class AsyncEnumerableTests : TestBase
 		internal bool ReplacedList => Volatile.Read(ref this.replaced) != 0;
 
 		internal bool EnteredWait => Volatile.Read(ref this.enteredWait) != 0;
+
+		internal CancellationToken PrefetchToken { get; set; }
+
+		internal bool PrefetchTokenCanceled
+		{
+			get
+			{
+				try
+				{
+					return this.PrefetchToken.IsCancellationRequested;
+				}
+				catch (ObjectDisposedException)
+				{
+					return true;
+				}
+			}
+		}
 
 		internal TaskCompletionSource<bool> Registered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -1670,6 +1793,7 @@ public partial class AsyncEnumerableTests : TestBase
 		{
 			public IAsyncEnumerator<int> GetAsyncEnumerator(CancellationToken cancellationToken = default)
 			{
+				owner.PrefetchToken = cancellationToken;
 				IAsyncEnumerator<int> inner = owner.Run(captured).GetAsyncEnumerator(cancellationToken);
 				CancellationTokenSource? linked = TryGetCompilerLinkedSource(inner);
 				Assert.NotNull(linked);

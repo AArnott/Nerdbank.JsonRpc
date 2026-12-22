@@ -686,6 +686,20 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 		/// </remarks>
 		private void StartLinkedCancelWorker(CancellationTokenSource linked)
 		{
+			// An empty capture is not stable. A callback can register after this read and have its list
+			// detached before the waiter polls, and a null field then looks the same as the empty capture.
+			// A no-op registration gives the capture a list instance to track. The wait still keys off
+			// that instance, not off this callback running.
+			CancellationTokenRegistration seed = default;
+			try
+			{
+				seed = linked.Token.Register(static () => { });
+			}
+			catch (ObjectDisposedException)
+			{
+				// The source was disposed before the list could be seeded.
+			}
+
 			// Capture before the worker runs. Cancel can detach this list and a racing Register can replace it
 			// before the waiter polls.
 			LinkedRegistrationList.Snapshot snapshot = LinkedRegistrationList.Capture(linked);
@@ -714,7 +728,14 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 				}
 			}
 
-			work.WaitUntilListTaken(snapshot);
+			try
+			{
+				work.WaitUntilListTaken(snapshot);
+			}
+			finally
+			{
+				seed.Dispose();
+			}
 		}
 
 		private bool TryGetObservedToken(out CancellationToken observed)
@@ -953,7 +974,7 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 				{
 					if (current is null)
 					{
-						// Still empty. Cancel of an empty source finishes without a callback to wait on.
+						// Still empty. The worker finishing covers a source that never grew a list.
 						return false;
 					}
 
