@@ -747,6 +747,26 @@ public partial class AsyncEnumerableTests : TestBase
 	}
 
 	/// <summary>
+	/// A linked-token callback registered while that token is being canceled waits for the prefetch token.
+	/// On Core that callback runs before any earlier registration, so cancellation must not wait for it.
+	/// </summary>
+	/// <returns>A task representing the test.</returns>
+	[Test]
+	public async Task LateLinkedCallbackWaitingForPrefetchTokenDoesNotDeadlock()
+	{
+		using CancellationTokenSource captured = new();
+		using CancellationTokenSource prefetch = CancellationTokenSource.CreateLinkedTokenSource(this.TimeoutToken);
+		LateLinkedCallbackIterator iterator = new();
+		Task prefetchTask = iterator.Produce(captured.Token).WithPrefetchAsync(1, prefetch.Token).AsTask();
+		await iterator.Registered.Task.WithCancellation(this.TimeoutToken);
+		prefetch.Cancel();
+		await Assert.ThrowsAnyAsync<OperationCanceledException>(() => prefetchTask.WithCancellation(this.TimeoutToken));
+		Assert.False(this.TimeoutToken.IsCancellationRequested);
+		await iterator.CallbackFinished.Task.WithCancellation(this.TimeoutToken);
+		Assert.False(captured.IsCancellationRequested);
+	}
+
+	/// <summary>
 	/// Natural completion disposes the compiler-linked source on runtimes that still own it.
 	/// Cancel and that completion run together. Both the linked-token callback and the prefetch-token
 	/// callback must finish. Awaiting only <c>Cancel</c> returns when the worker is queued.
@@ -846,8 +866,9 @@ public partial class AsyncEnumerableTests : TestBase
 	}
 
 	/// <summary>
-	/// Canceling the linked token resumes prefetch before the request token is flagged.
-	/// The wire error is still <see cref="JsonRpcErrorCode.RequestCancelled"/>.
+	/// Canceling the linked token resumes prefetch, and the wire error is still <see cref="JsonRpcErrorCode.RequestCancelled"/>.
+	/// The request flag at the throw races the request <see cref="CancellationTokenSource.Cancel()"/> that follows list capture,
+	/// so this test does not require that flag to still be clear.
 	/// </summary>
 	/// <param name="encoding">The wire encoding.</param>
 	/// <returns>A task representing the test.</returns>
@@ -866,7 +887,6 @@ public partial class AsyncEnumerableTests : TestBase
 			OperationCanceledException exception = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => enumeration.WithCancellation(this.TimeoutToken));
 			RemoteInvocationException remote = Assert.IsType<RemoteInvocationException>(exception.InnerException);
 			Assert.Equal(JsonRpcErrorCode.RequestCancelled, remote.ErrorDetails.Code);
-			Assert.False(fixture.Service.InlineRequestWasCanceledAtThrow);
 			Assert.False(fixture.Service.InlineCaptured!.IsCancellationRequested);
 		}
 		finally
@@ -1423,6 +1443,104 @@ public partial class AsyncEnumerableTests : TestBase
 #pragma warning restore VSTHRD002
 				caller.Cancel();
 				return inner;
+			}
+		}
+	}
+
+	/// <summary>
+	/// Keeps a callback registered on the compiler-linked token until that token is canceled.
+	/// The callback waits for the prefetch token, which is canceled only after the linked registration list is taken.
+	/// </summary>
+	private sealed class LateLinkedCallbackIterator
+	{
+		internal TaskCompletionSource<bool> Registered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+		internal TaskCompletionSource<bool> CallbackFinished { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+		public IAsyncEnumerable<int> Produce(CancellationToken captured) => new Enumerable(this, captured);
+
+		private async IAsyncEnumerable<int> Run([EnumeratorCancellation] CancellationToken cancellationToken)
+		{
+			await Task.Delay(Timeout.Infinite, cancellationToken).ConfigureAwait(false);
+			yield break;
+		}
+
+		private sealed class Enumerable(LateLinkedCallbackIterator owner, CancellationToken captured) : IAsyncEnumerable<int>
+		{
+			public IAsyncEnumerator<int> GetAsyncEnumerator(CancellationToken cancellationToken = default)
+			{
+				IAsyncEnumerator<int> inner = owner.Run(captured).GetAsyncEnumerator(cancellationToken);
+				CancellationTokenSource? linked = TryGetCompilerLinkedSource(inner);
+				Assert.NotNull(linked);
+				Hold hold = new(owner, linked, cancellationToken);
+				Thread spinner = new(static state => ((Hold)state!).Spin())
+				{
+					IsBackground = true,
+				};
+				spinner.Start(hold);
+				return inner;
+			}
+
+#if NET
+			[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Test-only lookup of the C# compiler's <>x__combinedTokens field.")]
+			[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "Test-only lookup of the C# compiler's <>x__combinedTokens field.")]
+#endif
+			private static CancellationTokenSource? TryGetCompilerLinkedSource(object enumerator)
+			{
+				FieldInfo? field = enumerator.GetType().GetField(
+					"<>x__combinedTokens",
+					BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+				return field?.GetValue(enumerator) as CancellationTokenSource;
+			}
+		}
+
+		/// <summary>Re-registers a callback that blocks until the prefetch token is canceled.</summary>
+		/// <param name="owner">The iterator that reports registration and callback completion.</param>
+		/// <param name="linked">The compiler-linked source.</param>
+		/// <param name="prefetch">The prefetch token. Linked callbacks must not be joined before this is canceled.</param>
+		private sealed class Hold(LateLinkedCallbackIterator owner, CancellationTokenSource linked, CancellationToken prefetch)
+		{
+			public void Spin()
+			{
+				CancellationTokenRegistration previous = default;
+				bool announced = false;
+				try
+				{
+					while (!linked.IsCancellationRequested)
+					{
+						// Keep the newest registration. Disposing it as the loop exits would remove the callback
+						// Cancel is about to run, and the test would never observe that callback.
+						CancellationTokenRegistration next = linked.Token.Register(static state => ((Hold)state!).Block(), this);
+						previous.Dispose();
+						previous = next;
+						if (!announced)
+						{
+							announced = true;
+							owner.Registered.TrySetResult(true);
+						}
+					}
+				}
+				catch (ObjectDisposedException)
+				{
+					owner.Registered.TrySetResult(true);
+				}
+			}
+
+			private void Block()
+			{
+				try
+				{
+					if (!prefetch.IsCancellationRequested)
+					{
+						prefetch.WaitHandle.WaitOne();
+					}
+				}
+				catch (ObjectDisposedException)
+				{
+					// The prefetch source was released. The callback still has to return.
+				}
+
+				owner.CallbackFinished.TrySetResult(true);
 			}
 		}
 	}
