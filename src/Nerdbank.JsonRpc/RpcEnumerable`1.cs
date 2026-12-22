@@ -679,10 +679,12 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 		/// <remarks>
 		/// On Core, <see cref="CancellationTokenSource.Cancel()"/> signals the wait handle before it takes the
 		/// registration list. A dispose that observes only the flag can clear that list and drop callbacks.
-		/// The list installed before <see cref="CancellationTokenSource.Cancel()"/> is remembered here.
+		/// The .NET Framework cancel path used here clears that list before it signals the wait handle.
+		/// The list installed before cancellation is remembered here.
 		/// <see cref="CancellationToken.Register(Action)"/> can install a different list after that one is detached,
-		/// so a null field is not the signal. This method returns once the remembered list is no longer the field,
-		/// without waiting for a callback. A callback on that list may block on the prefetch token.
+		/// so a null field is not the signal. This method returns once the remembered list is no longer the field
+		/// and the wait handle is signaled, without waiting for a callback. A callback on that list may block
+		/// on the prefetch token.
 		/// </remarks>
 		private void StartLinkedCancelWorker(CancellationTokenSource linked)
 		{
@@ -932,9 +934,12 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			/// <param name="readable">Whether <paramref name="list"/> was read from the runtime field.</param>
 			/// <param name="list">The list captured before cancellation. Updated if a list appears after an empty capture.</param>
 			/// <returns>
-			/// <see langword="true"/> once <paramref name="list"/> is no longer the field, or the source has been disposed.
-			/// A null field and a different list both count. <see cref="CancellationToken.Register(Action)"/> can install
-			/// that other list after <see cref="CancellationTokenSource.Cancel()"/> takes the original, and the new list stays installed.
+			/// <see langword="true"/> once the wait handle is signaled and <paramref name="list"/> is no longer the field,
+			/// or the source has been disposed. A null field and a different list both count.
+			/// <see cref="CancellationToken.Register(Action)"/> can install that other list after
+			/// <see cref="CancellationTokenSource.Cancel()"/> takes the original, and the new list stays installed.
+			/// The .NET Framework cancel path clears the list before it signals the wait handle, so a detached list
+			/// alone is too early.
 			/// </returns>
 #if NET
 			[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "Best-effort read of the runtime callback list. When the field is trimmed, disposal falls back to the public cancellation flag.")]
@@ -959,8 +964,8 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 				if (!readable)
 				{
 					// No known registration field. Joining callbacks would deadlock a callback that waits
-					// for the prefetch token, and nothing public sits between the flag and that join.
-					return true;
+					// for the prefetch token, and nothing public sits between the handle and that join.
+					return IsSignaled(linked);
 				}
 
 				if (!TryReadList(linked, out object? current))
@@ -984,7 +989,10 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 				if (!ReferenceEquals(current, list))
 				{
 					// Detached, or replaced by a registration that arrived after the detach.
-					return true;
+					// The .NET Framework cancel path clears the registration field before it signals the
+					// wait handle. Returning before that signal lets disposal close the handle while a
+					// waiter is still armed on it. Waiting for the handle does not join callbacks.
+					return IsSignaled(linked);
 				}
 
 				// The captured list is still installed, so Cancel has not taken it yet.
@@ -1026,6 +1034,7 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 						if (lookupState == 0)
 						{
 							registrationsField = typeof(CancellationTokenSource).GetField("_registrations", BindingFlags.Instance | BindingFlags.NonPublic)
+								?? typeof(CancellationTokenSource).GetField("_callbackPartitions", BindingFlags.Instance | BindingFlags.NonPublic)
 								?? typeof(CancellationTokenSource).GetField("_registeredCallbacksLists", BindingFlags.Instance | BindingFlags.NonPublic)
 								?? typeof(CancellationTokenSource).GetField("m_registeredCallbacksLists", BindingFlags.Instance | BindingFlags.NonPublic);
 							Volatile.Write(ref lookupState, registrationsField is null ? 2 : 1);
@@ -1037,6 +1046,28 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 
 				field = registrationsField;
 				return state == 1;
+			}
+
+			/// <summary>Gets a value indicating whether the cancellation wait handle has been signaled.</summary>
+			/// <param name="linked">The compiler-linked source.</param>
+			/// <returns><see langword="true"/> when the handle is signaled or the source has been disposed.</returns>
+			/// <remarks>
+			/// <see cref="CancellationTokenSource"/> can dispose its wait handle while this read is in progress.
+			/// The handle getter can then return <see langword="null"/>, and <see cref="WaitHandle.WaitOne(int)"/>
+			/// can observe a handle that was closed after the getter returned it.
+			/// </remarks>
+			private static bool IsSignaled(CancellationTokenSource linked)
+			{
+				try
+				{
+					WaitHandle? handle = linked.Token.WaitHandle;
+					return handle is null || handle.WaitOne(0);
+				}
+				catch (Exception ex) when (ex is ObjectDisposedException or NullReferenceException)
+				{
+					// Dispose raced the getter or the wait. The source is gone, so this wait is over.
+					return true;
+				}
 			}
 
 			/// <summary>The registration list observed before <see cref="CancellationTokenSource.Cancel()"/>.</summary>
