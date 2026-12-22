@@ -1632,13 +1632,25 @@ public partial class AsyncEnumerableTests : TestBase
 
 			try
 			{
-				_ = RuntimeHelpers.GetUninitializedObject(field.FieldType);
+				_ = CreateUninitialized(field.FieldType);
 				return field;
 			}
 			catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PlatformNotSupportedException)
 			{
 				return null;
 			}
+		}
+
+#if NET
+		[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2067", Justification = "Test-only construction of an uninitialized callback list.")]
+#endif
+		private static object CreateUninitialized(Type type)
+		{
+#if NET
+			return RuntimeHelpers.GetUninitializedObject(type);
+#else
+			return System.Runtime.Serialization.FormatterServices.GetUninitializedObject(type);
+#endif
 		}
 
 		private void MarkReplaced() => Volatile.Write(ref this.replaced, 1);
@@ -1689,7 +1701,7 @@ public partial class AsyncEnumerableTests : TestBase
 #endif
 		private sealed class Hold(ReplacedRegistrationListIterator owner, CancellationTokenSource linked, CancellationToken prefetch, FieldInfo registrationsField)
 		{
-			private readonly object replacement = RuntimeHelpers.GetUninitializedObject(registrationsField.FieldType);
+			private readonly object replacement = CreateUninitialized(registrationsField.FieldType);
 
 			public void Register()
 			{
