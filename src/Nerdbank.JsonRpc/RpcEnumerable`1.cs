@@ -705,7 +705,7 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			// Capture before the worker runs. Cancel can detach this list and a racing Register can replace it
 			// before the waiter polls.
 			LinkedRegistrationList.Snapshot snapshot = LinkedRegistrationList.Capture(linked);
-			LinkedCancelWork work = new(this, linked);
+			LinkedCancelWork work = new(this, linked, seed);
 			try
 			{
 				// A pool work item can block inside a user callback for as long as the iterator takes to resume.
@@ -724,20 +724,18 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 				}
 				catch (Exception fallbackEx) when (fallbackEx is NotSupportedException or OutOfMemoryException)
 				{
-					// The worker never started, so nothing else will drop the pending count.
+					// The worker never started, so nothing else will drop the pending count or release the seed.
+					seed.Dispose();
 					this.CompleteCancel();
 					throw;
 				}
 			}
 
-			try
-			{
-				work.WaitUntilListTaken(snapshot);
-			}
-			finally
-			{
-				seed.Dispose();
-			}
+			// The worker disposes the seed after its callbacks return. Dispose waits for a matching
+			// callback ID, and on .NET Core 3.1 and .NET 5 those IDs are partition-local. Disposing
+			// here can wait for a different callback that is itself waiting for the prefetch token,
+			// and that token is canceled only after this method returns.
+			work.WaitUntilListTaken(snapshot);
 		}
 
 		private bool TryGetObservedToken(out CancellationToken observed)
@@ -915,7 +913,7 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			/// <param name="linked">The compiler-linked source.</param>
 			/// <returns>The list that <see cref="CancellationTokenSource.Cancel()"/> will take, when the field can be read.</returns>
 #if NET
-			[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "Best-effort read of the runtime callback list. When the field is trimmed, disposal falls back to the public cancellation flag.")]
+			[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "Best-effort read of the runtime callback list. When the field is trimmed, the waiter falls back to the linked wait handle.")]
 #endif
 			internal static Snapshot Capture(CancellationTokenSource linked)
 			{
@@ -942,7 +940,7 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			/// alone is too early.
 			/// </returns>
 #if NET
-			[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "Best-effort read of the runtime callback list. When the field is trimmed, disposal falls back to the public cancellation flag.")]
+			[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "Best-effort read of the runtime callback list. When the field is trimmed, the waiter falls back to the linked wait handle.")]
 #endif
 			internal static bool IsTaken(CancellationTokenSource linked, bool readable, ref object? list)
 			{
@@ -1000,7 +998,7 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			}
 
 #if NET
-			[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "Best-effort read of the runtime callback list. When the field is trimmed, disposal falls back to the public cancellation flag.")]
+			[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "Best-effort read of the runtime callback list. When the field is trimmed, the waiter falls back to the linked wait handle.")]
 #endif
 			private static bool TryReadList(CancellationTokenSource linked, out object? list)
 			{
@@ -1022,7 +1020,7 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			}
 
 #if NET
-			[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "Best-effort lookup of the runtime callback list. When the field is trimmed, disposal falls back to the public cancellation flag.")]
+			[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "Best-effort lookup of the runtime callback list. When the field is trimmed, the waiter falls back to the linked wait handle.")]
 #endif
 			private static bool TryGetRegistrationsField(out FieldInfo? field)
 			{
@@ -1033,10 +1031,13 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 					{
 						if (lookupState == 0)
 						{
+							// These runtimes detach the registration object during Cancel, so the waiter can
+							// return before callbacks run. Older runtimes leave the callback list installed
+							// until Dispose. Waiting for that list to change joins Cancel, and a callback
+							// that waits for the prefetch token then deadlocks. Those runtimes use the
+							// wait-handle fallback instead.
 							registrationsField = typeof(CancellationTokenSource).GetField("_registrations", BindingFlags.Instance | BindingFlags.NonPublic)
-								?? typeof(CancellationTokenSource).GetField("_callbackPartitions", BindingFlags.Instance | BindingFlags.NonPublic)
-								?? typeof(CancellationTokenSource).GetField("_registeredCallbacksLists", BindingFlags.Instance | BindingFlags.NonPublic)
-								?? typeof(CancellationTokenSource).GetField("m_registeredCallbacksLists", BindingFlags.Instance | BindingFlags.NonPublic);
+								?? typeof(CancellationTokenSource).GetField("_callbackPartitions", BindingFlags.Instance | BindingFlags.NonPublic);
 							Volatile.Write(ref lookupState, registrationsField is null ? 2 : 1);
 						}
 					}
@@ -1088,12 +1089,14 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 		{
 			private readonly OwnedCancellation owner;
 			private readonly CancellationTokenSource linked;
+			private readonly CancellationTokenRegistration seed;
 			private readonly ManualResetEvent finished = new(false);
 
-			internal LinkedCancelWork(OwnedCancellation owner, CancellationTokenSource linked)
+			internal LinkedCancelWork(OwnedCancellation owner, CancellationTokenSource linked, CancellationTokenRegistration seed)
 			{
 				this.owner = owner;
 				this.linked = linked;
+				this.seed = seed;
 			}
 
 			internal void Run()
@@ -1122,6 +1125,9 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 					// Callbacks have returned. The owned source can be disposed now, and not before.
 					this.owner.CompleteCancel();
 					this.finished.Dispose();
+
+					// Cancellation has finished, so Dispose does not wait on a callback ID.
+					this.seed.Dispose();
 				}
 			}
 
