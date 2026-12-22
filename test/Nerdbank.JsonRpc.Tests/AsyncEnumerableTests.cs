@@ -767,6 +767,45 @@ public partial class AsyncEnumerableTests : TestBase
 	}
 
 	/// <summary>
+	/// A registration that lands after <see cref="CancellationTokenSource.Cancel()"/> detaches the original list
+	/// leaves a new list installed. Cancellation must not wait for that field to go back to null.
+	/// </summary>
+	/// <returns>A task representing the test.</returns>
+	[Test]
+	public async Task ReplacedRegistrationListDoesNotDeadlockLinkedCancel()
+	{
+		if (!ReplacedRegistrationListIterator.CanReplaceRegistrationList())
+		{
+			Skip.Test("The runtime callback list is not visible to this test.");
+		}
+
+		// The waiter can observe the detached list in the moment before the callback installs the replacement.
+		// That attempt does not exercise the stuck field. Repeat until the callback is the side that waits.
+		for (int attempt = 0; attempt < 8; attempt++)
+		{
+			using CancellationTokenSource captured = new();
+			using CancellationTokenSource prefetch = CancellationTokenSource.CreateLinkedTokenSource(this.TimeoutToken);
+			ReplacedRegistrationListIterator iterator = new();
+			Task prefetchTask = iterator.Produce(captured.Token).WithPrefetchAsync(1, prefetch.Token).AsTask();
+			await iterator.Registered.Task.WithCancellation(this.TimeoutToken);
+			prefetch.Cancel();
+			await Assert.ThrowsAnyAsync<OperationCanceledException>(() => prefetchTask.WithCancellation(this.TimeoutToken));
+			Assert.False(this.TimeoutToken.IsCancellationRequested);
+			await iterator.CallbackFinished.Task.WithCancellation(this.TimeoutToken);
+			if (!iterator.EnteredWait)
+			{
+				continue;
+			}
+
+			Assert.True(iterator.ReplacedList);
+			Assert.False(captured.IsCancellationRequested);
+			return;
+		}
+
+		Assert.Fail("The linked callback never waited on the prefetch token.");
+	}
+
+	/// <summary>
 	/// Natural completion disposes the compiler-linked source on runtimes that still own it.
 	/// Cancel and that completion run together. Both the linked-token callback and the prefetch-token
 	/// callback must finish. Awaiting only <c>Cancel</c> returns when the worker is queued.
@@ -1532,6 +1571,152 @@ public partial class AsyncEnumerableTests : TestBase
 				{
 					if (!prefetch.IsCancellationRequested)
 					{
+						prefetch.WaitHandle.WaitOne();
+					}
+				}
+				catch (ObjectDisposedException)
+				{
+					// The prefetch source was released. The callback still has to return.
+				}
+
+				owner.CallbackFinished.TrySetResult(true);
+			}
+		}
+	}
+
+	/// <summary>
+	/// Registers one linked-token callback that waits for the prefetch token, and installs a replacement callback list
+	/// as soon as cancellation detaches the original. A racing registration leaves that new list installed.
+	/// </summary>
+	private sealed class ReplacedRegistrationListIterator
+	{
+		private int replaced;
+		private int enteredWait;
+
+		internal ReplacedRegistrationListIterator()
+		{
+			this.RegistrationsField = TryGetRegistrationsField();
+		}
+
+		internal bool ReplacedList => Volatile.Read(ref this.replaced) != 0;
+
+		internal bool EnteredWait => Volatile.Read(ref this.enteredWait) != 0;
+
+		internal TaskCompletionSource<bool> Registered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+		internal TaskCompletionSource<bool> CallbackFinished { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+		private FieldInfo? RegistrationsField { get; }
+
+		private Hold? Registration { get; set; }
+
+		public IAsyncEnumerable<int> Produce(CancellationToken captured) => new Enumerable(this, captured);
+
+#if NET
+		[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "Test-only lookup of the runtime callback list.")]
+		[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2072", Justification = "Test-only construction of an uninitialized callback list.")]
+#endif
+		internal static bool CanReplaceRegistrationList() => TryGetRegistrationsField() is not null;
+
+#if NET
+		[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "Test-only lookup of the runtime callback list.")]
+		[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2072", Justification = "Test-only construction of an uninitialized callback list.")]
+#endif
+		private static FieldInfo? TryGetRegistrationsField()
+		{
+			FieldInfo? field = typeof(CancellationTokenSource).GetField("_registrations", BindingFlags.Instance | BindingFlags.NonPublic);
+			if (field is null)
+			{
+				return null;
+			}
+
+			try
+			{
+				_ = RuntimeHelpers.GetUninitializedObject(field.FieldType);
+				return field;
+			}
+			catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PlatformNotSupportedException)
+			{
+				return null;
+			}
+		}
+
+		private void MarkReplaced() => Volatile.Write(ref this.replaced, 1);
+
+		private void MarkEnteredWait() => Volatile.Write(ref this.enteredWait, 1);
+
+		private async IAsyncEnumerable<int> Run([EnumeratorCancellation] CancellationToken cancellationToken)
+		{
+			// Register after Delay so this callback runs first and can replace the list before it waits.
+			Task pending = Task.Delay(Timeout.Infinite, cancellationToken);
+			this.Registration!.Register();
+			await pending.ConfigureAwait(false);
+			yield break;
+		}
+
+		private sealed class Enumerable(ReplacedRegistrationListIterator owner, CancellationToken captured) : IAsyncEnumerable<int>
+		{
+			public IAsyncEnumerator<int> GetAsyncEnumerator(CancellationToken cancellationToken = default)
+			{
+				IAsyncEnumerator<int> inner = owner.Run(captured).GetAsyncEnumerator(cancellationToken);
+				CancellationTokenSource? linked = TryGetCompilerLinkedSource(inner);
+				Assert.NotNull(linked);
+				Assert.NotNull(owner.RegistrationsField);
+				owner.Registration = new Hold(owner, linked, cancellationToken, owner.RegistrationsField);
+				return inner;
+			}
+
+#if NET
+			[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Test-only lookup of the C# compiler's <>x__combinedTokens field.")]
+			[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "Test-only lookup of the C# compiler's <>x__combinedTokens field.")]
+#endif
+			private static CancellationTokenSource? TryGetCompilerLinkedSource(object enumerator)
+			{
+				FieldInfo? field = enumerator.GetType().GetField(
+					"<>x__combinedTokens",
+					BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+				return field?.GetValue(enumerator) as CancellationTokenSource;
+			}
+		}
+
+		/// <summary>Installs a replacement list the moment cancellation detaches the original, then blocks on the prefetch token.</summary>
+		/// <param name="owner">The iterator that reports completion.</param>
+		/// <param name="linked">The compiler-linked source.</param>
+		/// <param name="prefetch">The prefetch token. The linked callback waits for this.</param>
+		/// <param name="registrationsField">The runtime field that stores the callback list.</param>
+#if NET
+		[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2072", Justification = "Test-only construction of an uninitialized callback list.")]
+#endif
+		private sealed class Hold(ReplacedRegistrationListIterator owner, CancellationTokenSource linked, CancellationToken prefetch, FieldInfo registrationsField)
+		{
+			private readonly object replacement = RuntimeHelpers.GetUninitializedObject(registrationsField.FieldType);
+
+			public void Register()
+			{
+				linked.Token.Register(static state => ((Hold)state!).Block(), this);
+				owner.Registered.TrySetResult(true);
+			}
+
+			private void Block()
+			{
+				try
+				{
+					if (registrationsField.GetValue(linked) is null)
+					{
+						registrationsField.SetValue(linked, this.replacement);
+						owner.MarkReplaced();
+					}
+				}
+				catch (Exception ex) when (ex is ObjectDisposedException or FieldAccessException or TargetException or ArgumentException)
+				{
+					// The list could not be replaced. The wait below is still the deadlock hazard.
+				}
+
+				try
+				{
+					if (!prefetch.IsCancellationRequested)
+					{
+						owner.MarkEnteredWait();
 						prefetch.WaitHandle.WaitOne();
 					}
 				}

@@ -679,11 +679,16 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 		/// <remarks>
 		/// On Core, <see cref="CancellationTokenSource.Cancel()"/> signals the wait handle before it takes the
 		/// registration list. A dispose that observes only the flag can clear that list and drop callbacks.
-		/// The list field is cleared when that list has been taken, and this method returns then, without waiting
-		/// for a callback. A later registration runs first and may block on the prefetch token.
+		/// The list installed before <see cref="CancellationTokenSource.Cancel()"/> is remembered here.
+		/// <see cref="CancellationToken.Register(Action)"/> can install a different list after that one is detached,
+		/// so a null field is not the signal. This method returns once the remembered list is no longer the field,
+		/// without waiting for a callback. A callback on that list may block on the prefetch token.
 		/// </remarks>
 		private void StartLinkedCancelWorker(CancellationTokenSource linked)
 		{
+			// Capture before the worker runs. Cancel can detach this list and a racing Register can replace it
+			// before the waiter polls.
+			LinkedRegistrationList.Snapshot snapshot = LinkedRegistrationList.Capture(linked);
 			LinkedCancelWork work = new(this, linked);
 			try
 			{
@@ -709,7 +714,7 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 				}
 			}
 
-			work.WaitUntilListTaken();
+			work.WaitUntilListTaken(snapshot);
 		}
 
 		private bool TryGetObservedToken(out CancellationToken observed)
@@ -876,25 +881,44 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			}
 		}
 
-		/// <summary>Observes whether a linked source still owns its callback list.</summary>
+		/// <summary>Observes whether a linked source still owns the callback list captured before cancellation.</summary>
 		private static class LinkedRegistrationList
 		{
 			private static readonly object Gate = new();
 			private static FieldInfo? registrationsField;
 			private static int lookupState;
 
+			/// <summary>Reads the registration list before cancellation detaches it.</summary>
+			/// <param name="linked">The compiler-linked source.</param>
+			/// <returns>The list that <see cref="CancellationTokenSource.Cancel()"/> will take, when the field can be read.</returns>
+#if NET
+			[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "Best-effort read of the runtime callback list. When the field is trimmed, disposal falls back to the public cancellation flag.")]
+#endif
+			internal static Snapshot Capture(CancellationTokenSource linked)
+			{
+				if (!TryReadList(linked, out object? list))
+				{
+					return new Snapshot(readable: false, list: null);
+				}
+
+				return new Snapshot(readable: true, list);
+			}
+
 			/// <summary>
-			/// Gets a value indicating whether <paramref name="linked"/> no longer has a callback list to drop.
+			/// Gets a value indicating whether <paramref name="linked"/> no longer owns <paramref name="list"/>.
 			/// </summary>
 			/// <param name="linked">The compiler-linked source.</param>
+			/// <param name="readable">Whether <paramref name="list"/> was read from the runtime field.</param>
+			/// <param name="list">The list captured before cancellation. Updated if a list appears after an empty capture.</param>
 			/// <returns>
-			/// <see langword="true"/> after the list has been taken or the source has been disposed.
-			/// The token flag alone is not enough: Core sets it before taking the list.
+			/// <see langword="true"/> once <paramref name="list"/> is no longer the field, or the source has been disposed.
+			/// A null field and a different list both count. <see cref="CancellationToken.Register(Action)"/> can install
+			/// that other list after <see cref="CancellationTokenSource.Cancel()"/> takes the original, and the new list stays installed.
 			/// </returns>
 #if NET
 			[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "Best-effort read of the runtime callback list. When the field is trimmed, disposal falls back to the public cancellation flag.")]
 #endif
-			internal static bool IsTaken(CancellationTokenSource linked)
+			internal static bool IsTaken(CancellationTokenSource linked, bool readable, ref object? list)
 			{
 				bool canceled;
 				try
@@ -911,19 +935,60 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 					return false;
 				}
 
-				if (!TryGetRegistrationsField(out FieldInfo? registrations))
+				if (!readable)
 				{
-					// The runtime shape is unknown. The flag is the only public signal.
+					// No known registration field. Joining callbacks would deadlock a callback that waits
+					// for the prefetch token, and nothing public sits between the flag and that join.
 					return true;
+				}
+
+				if (!TryReadList(linked, out object? current))
+				{
+					// A failed read is not a completed handoff. The worker finishing covers a source that
+					// no longer exposes the list.
+					return false;
+				}
+
+				if (list is null)
+				{
+					if (current is null)
+					{
+						// Still empty. Cancel of an empty source finishes without a callback to wait on.
+						return false;
+					}
+
+					list = current;
+				}
+
+				if (!ReferenceEquals(current, list))
+				{
+					// Detached, or replaced by a registration that arrived after the detach.
+					return true;
+				}
+
+				// The captured list is still installed, so Cancel has not taken it yet.
+				return false;
+			}
+
+#if NET
+			[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "Best-effort read of the runtime callback list. When the field is trimmed, disposal falls back to the public cancellation flag.")]
+#endif
+			private static bool TryReadList(CancellationTokenSource linked, out object? list)
+			{
+				list = null;
+				if (!TryGetRegistrationsField(out FieldInfo? field))
+				{
+					return false;
 				}
 
 				try
 				{
-					return registrations!.GetValue(linked) is null;
+					list = field!.GetValue(linked);
+					return true;
 				}
 				catch (Exception ex) when (ex is FieldAccessException or TargetException or NotSupportedException or ArgumentException)
 				{
-					return true;
+					return false;
 				}
 			}
 
@@ -951,6 +1016,18 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 
 				field = registrationsField;
 				return state == 1;
+			}
+
+			/// <summary>The registration list observed before <see cref="CancellationTokenSource.Cancel()"/>.</summary>
+			/// <param name="readable">Whether the runtime field could be read.</param>
+			/// <param name="list">The list instance, or <see langword="null"/> when there were no registrations.</param>
+			internal readonly struct Snapshot(bool readable, object? list)
+			{
+				/// <summary>Gets a value indicating whether the runtime field could be read.</summary>
+				internal bool Readable { get; } = readable;
+
+				/// <summary>Gets the list instance captured before cancellation.</summary>
+				internal object? List { get; } = list;
 			}
 		}
 
@@ -1000,11 +1077,13 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			/// Blocks until <see cref="CancellationTokenSource.Cancel()"/> has taken the registration list,
 			/// or <see cref="Run"/> has finished.
 			/// </summary>
-			internal void WaitUntilListTaken()
+			/// <param name="snapshot">The list captured before the worker calls <see cref="Run"/>.</param>
+			internal void WaitUntilListTaken(LinkedRegistrationList.Snapshot snapshot)
 			{
+				object? list = snapshot.List;
 				try
 				{
-					while (!LinkedRegistrationList.IsTaken(this.linked))
+					while (!LinkedRegistrationList.IsTaken(this.linked, snapshot.Readable, ref list))
 					{
 						if (this.finished.WaitOne(1))
 						{
