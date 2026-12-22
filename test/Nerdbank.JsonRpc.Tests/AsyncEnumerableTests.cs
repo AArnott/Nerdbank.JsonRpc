@@ -866,6 +866,7 @@ public partial class AsyncEnumerableTests : TestBase
 			OperationCanceledException exception = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => enumeration.WithCancellation(this.TimeoutToken));
 			RemoteInvocationException remote = Assert.IsType<RemoteInvocationException>(exception.InnerException);
 			Assert.Equal(JsonRpcErrorCode.RequestCancelled, remote.ErrorDetails.Code);
+			Assert.False(fixture.Service.InlineRequestWasCanceledAtThrow);
 			Assert.False(fixture.Service.InlineCaptured!.IsCancellationRequested);
 		}
 		finally
