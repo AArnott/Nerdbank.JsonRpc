@@ -779,47 +779,42 @@ public partial class AsyncEnumerableTests : TestBase
 			Skip.Test("The runtime callback list is not visible to this test.");
 		}
 
-		// A completed cancel does not prove the waiter saw the replacement. The waiter can return on the
-		// detached null field, and the callback can still install the replacement and wait afterward.
-		// Accept an attempt only after the replacement is visible while the prefetch token is still clear.
-		for (int attempt = 0; attempt < 8; attempt++)
+		// The callback installs the replacement and then holds cancellation open until this test has
+		// observed that list. Prefetch cannot finish while the callback is held, so the observation
+		// does not race completion. A waiter that requires the field to become null stays stuck after
+		// the callback is released, because the replacement remains installed.
+		using CancellationTokenSource captured = new();
+		using CancellationTokenSource prefetch = CancellationTokenSource.CreateLinkedTokenSource(this.TimeoutToken);
+		ReplacedRegistrationListIterator iterator = new();
+		Task prefetchTask = iterator.Produce(captured.Token).WithPrefetchAsync(1, prefetch.Token).AsTask();
+		await iterator.Registered.Task.WithCancellation(this.TimeoutToken);
+		prefetch.Cancel();
+		try
 		{
-			using CancellationTokenSource captured = new();
-			using CancellationTokenSource prefetch = CancellationTokenSource.CreateLinkedTokenSource(this.TimeoutToken);
-			ReplacedRegistrationListIterator iterator = new();
-			Task prefetchTask = iterator.Produce(captured.Token).WithPrefetchAsync(1, prefetch.Token).AsTask();
-			await iterator.Registered.Task.WithCancellation(this.TimeoutToken);
-			prefetch.Cancel();
-
-			bool observedReplacement = false;
-			while (!prefetchTask.IsCompleted)
+			while (!iterator.ReplacedList)
 			{
 				this.TimeoutToken.ThrowIfCancellationRequested();
-				if (iterator.ReplacedList && !iterator.PrefetchTokenCanceled)
-				{
-					observedReplacement = true;
-					break;
-				}
-
+				Assert.False(prefetchTask.IsCompleted);
 				await Task.Yield();
 			}
 
-			if (!observedReplacement)
-			{
-				await Assert.ThrowsAnyAsync<OperationCanceledException>(() => prefetchTask.WithCancellation(this.TimeoutToken));
-				Assert.False(this.TimeoutToken.IsCancellationRequested);
-				continue;
-			}
-
+			Assert.False(prefetchTask.IsCompleted);
+			iterator.ReleaseCallback.Set();
 			await Assert.ThrowsAnyAsync<OperationCanceledException>(() => prefetchTask.WithCancellation(this.TimeoutToken));
 			Assert.False(this.TimeoutToken.IsCancellationRequested);
-			await iterator.CallbackFinished.Task.WithCancellation(this.TimeoutToken);
-			Assert.True(iterator.EnteredWait);
 			Assert.False(captured.IsCancellationRequested);
-			return;
 		}
+		finally
+		{
+			iterator.ReleaseCallback.Set();
+			DateTime deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+			while (!iterator.CallbackFinished.Task.IsCompleted && DateTime.UtcNow < deadline)
+			{
+				await Task.Yield();
+			}
 
-		Assert.Fail("The replacement list was never visible while the prefetch token was still clear.");
+			iterator.ReleaseCallback.Dispose();
+		}
 	}
 
 	/// <summary>
@@ -1691,13 +1686,12 @@ public partial class AsyncEnumerableTests : TestBase
 	}
 
 	/// <summary>
-	/// Registers one linked-token callback that waits for the prefetch token, and installs a replacement callback list
-	/// as soon as cancellation detaches the original. A racing registration leaves that new list installed.
+	/// Registers one linked-token callback that installs a replacement callback list as soon as cancellation
+	/// detaches the original, then waits until the test releases it. A racing registration leaves that new list installed.
 	/// </summary>
 	private sealed class ReplacedRegistrationListIterator
 	{
 		private int replaced;
-		private int enteredWait;
 
 		internal ReplacedRegistrationListIterator()
 		{
@@ -1706,24 +1700,9 @@ public partial class AsyncEnumerableTests : TestBase
 
 		internal bool ReplacedList => Volatile.Read(ref this.replaced) != 0;
 
-		internal bool EnteredWait => Volatile.Read(ref this.enteredWait) != 0;
-
 		internal CancellationToken PrefetchToken { get; set; }
 
-		internal bool PrefetchTokenCanceled
-		{
-			get
-			{
-				try
-				{
-					return this.PrefetchToken.IsCancellationRequested;
-				}
-				catch (ObjectDisposedException)
-				{
-					return true;
-				}
-			}
-		}
+		internal ManualResetEventSlim ReleaseCallback { get; } = new(false);
 
 		internal TaskCompletionSource<bool> Registered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -1778,8 +1757,6 @@ public partial class AsyncEnumerableTests : TestBase
 
 		private void MarkReplaced() => Volatile.Write(ref this.replaced, 1);
 
-		private void MarkEnteredWait() => Volatile.Write(ref this.enteredWait, 1);
-
 		private async IAsyncEnumerable<int> Run([EnumeratorCancellation] CancellationToken cancellationToken)
 		{
 			// Register after Delay so this callback runs first and can replace the list before it waits.
@@ -1815,10 +1792,10 @@ public partial class AsyncEnumerableTests : TestBase
 			}
 		}
 
-		/// <summary>Installs a replacement list the moment cancellation detaches the original, then blocks on the prefetch token.</summary>
+		/// <summary>Installs a replacement list the moment cancellation detaches the original, then waits until the test releases the callback.</summary>
 		/// <param name="owner">The iterator that reports completion.</param>
 		/// <param name="linked">The compiler-linked source.</param>
-		/// <param name="prefetch">The prefetch token. The linked callback waits for this.</param>
+		/// <param name="prefetch">The prefetch token. The callback records whether this was still clear when it started waiting.</param>
 		/// <param name="registrationsField">The runtime field that stores the callback list.</param>
 #if NET
 		[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2072", Justification = "Test-only construction of an uninitialized callback list.")]
@@ -1850,15 +1827,16 @@ public partial class AsyncEnumerableTests : TestBase
 
 				try
 				{
+					// Hold cancellation here so the test can observe the replacement before prefetch can finish.
+					owner.ReleaseCallback.Wait();
 					if (!prefetch.IsCancellationRequested)
 					{
-						owner.MarkEnteredWait();
 						prefetch.WaitHandle.WaitOne();
 					}
 				}
 				catch (ObjectDisposedException)
 				{
-					// The prefetch source was released. The callback still has to return.
+					// The test or the prefetch source was released. The callback still has to return.
 				}
 
 				owner.CallbackFinished.TrySetResult(true);
