@@ -277,6 +277,7 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 		private readonly InboundRequestCancellation? lease;
 		private readonly bool ownsSource;
 		private readonly object gate = new();
+		private Action? beforeRequestCancel;
 		private CancellationTokenSource? compilerLinked;
 		private RegisteredWaitHandle? waitRegistration;
 		private TaskCompletionSource<bool>? signaled;
@@ -306,7 +307,12 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 		/// <summary>Cancels and releases an existing request source instead of a private one.</summary>
 		/// <param name="lease">The request lease. The caller has already armed it.</param>
 		/// <returns>The cancellation owner.</returns>
-		internal static OwnedCancellation Adopt(InboundRequestCancellation lease) => new(lease.Source, lease, ownsSource: false);
+		internal static OwnedCancellation Adopt(InboundRequestCancellation lease)
+		{
+			OwnedCancellation owner = new(lease.Source, lease, ownsSource: false);
+			owner.AttachToRequestCancel();
+			return owner;
+		}
 
 		/// <summary>Queues cancellation so the caller's stack, including connection shutdown, is not blocked by iterator callbacks.</summary>
 		internal void CancelFromLinkedToken()
@@ -352,31 +358,26 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 				return;
 			}
 
-			bool queueCatchUp;
+			// Publish before reading the cancel flag. The adopted-request hook reads this field and, on a miss,
+			// cancels the request source. HasCancelStarted is set before that hook runs. Writing the field
+			// first and then reading the flag means one of the two sides observes the other.
+			Interlocked.Exchange(ref this.compilerLinked, linked);
+
+			bool catchUp;
 			lock (this.gate)
 			{
-				Volatile.Write(ref this.compilerLinked, linked);
-
-				// Cancellation may already be queued or finished from inside GetAsyncEnumerator, before this
-				// source was visible. Catch up off this stack: a callback waiting for finally would deadlock
-				// prefetch if it ran here, because disposal has not started.
-				queueCatchUp = this.cancelScheduled || this.IsCanceled();
-				if (queueCatchUp)
+				// Cancellation may already be in progress from inside GetAsyncEnumerator, before this source
+				// was visible. The request flag can still be clear: the hook signals this link before
+				// CancellationTokenSource.Cancel(). A request callback registered after the compiler link
+				// would otherwise run first and could block that link until finally.
+				catchUp = this.cancelScheduled || this.IsCanceled() || this.lease is { HasCancelStarted: true };
+				if (catchUp)
 				{
 					this.pendingCancels++;
 				}
 			}
 
-			if (!queueCatchUp)
-			{
-				return;
-			}
-
-			try
-			{
-				ThreadPool.QueueUserWorkItem(static state => ((OwnedCancellation)state!).CancelLinkedCatchUp(), this);
-			}
-			catch (NotSupportedException)
+			if (catchUp)
 			{
 				this.CancelLinkedCatchUp();
 			}
@@ -546,8 +547,8 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 		}
 
 		/// <summary>
-		/// Cancels a compiler-linked source discovered after cancellation was already queued.
-		/// Runs off the prefetch stack so a callback can block on disposal.
+		/// Cancels a compiler-linked source discovered after cancellation of <see cref="source"/> has already begun.
+		/// Linked callbacks run off this stack, so one of them can block until disposal.
 		/// </summary>
 		private void CancelLinkedCatchUp()
 		{
@@ -593,9 +594,11 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 		/// <remarks>
 		/// <see cref="CancellationTokenSource.Cancel()"/> runs callbacks before it returns. A linked callback can
 		/// wait for the iterator's <see langword="finally"/> block while that block waits for <see cref="source"/>.
-		/// Joining the linked callbacks first leaves both waits stuck. The flag still has to flip before
-		/// <see cref="source"/> callbacks run, or an earlier prefetch-token callback can dispose the link
-		/// before the iterator observes it.
+		/// Joining the linked callbacks first leaves both waits stuck. The caller waits until
+		/// <see cref="CancellationTokenSource.Cancel()"/> has taken the registration list, which is later than the
+		/// token flag on Core. Returning at the flag lets disposal clear that list and drop the callbacks.
+		/// The flag still has to be visible before <see cref="source"/> callbacks run, or an earlier
+		/// prefetch-token callback can dispose the link before the iterator observes it.
 		/// The linked callbacks are still counted in <see cref="pendingCancels"/> until they return, so
 		/// <see cref="Release"/> does not dispose <see cref="source"/> while one of them is reading its token.
 		/// That count does not delay <see cref="source"/> cancellation or iterator disposal.
@@ -651,11 +654,10 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 
 			try
 			{
-				// A dedicated thread calls Cancel so its callbacks are snapshotted before it invokes them.
-				// CancelAsync can lose that race: iterator disposal clears the registration list
-				// before the queued handlers run, and the callback never starts.
-				// This thread waits only until the flag is visible, then cancels the prefetch source.
-				// The worker keeps the pending count until the callbacks return.
+				// A dedicated thread calls Cancel. This thread waits until that call has taken the registration
+				// list, not until the callbacks return: one of them can block on iterator disposal.
+				// Waiting only for the token flag is too early. Core signals the flag before it takes the list,
+				// and disposal in that window drops the callbacks.
 				this.StartLinkedCancelWorker(linked, token);
 			}
 			finally
@@ -671,37 +673,69 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			}
 		}
 
-		/// <summary>Starts <see cref="CancellationTokenSource.Cancel()"/> on its own thread and waits until its flag is visible.</summary>
+		/// <summary>Starts <see cref="CancellationTokenSource.Cancel()"/> on its own thread and waits until its callbacks have been captured.</summary>
 		/// <param name="linked">The compiler-linked source.</param>
 		/// <param name="token">The token of <paramref name="linked"/>.</param>
+		/// <remarks>
+		/// On Core, <see cref="CancellationTokenSource.Cancel()"/> signals the wait handle before it takes the
+		/// registration list. A dispose that observes only the flag can clear that list and drop callbacks.
+		/// The sentinel is registered last, so it runs first once the list has been taken, and this method
+		/// returns without waiting for callbacks that may block on iterator disposal.
+		/// </remarks>
 		private void StartLinkedCancelWorker(CancellationTokenSource linked, CancellationToken token)
 		{
-			LinkedCancelWork work = new(this, linked);
+			using ManualResetEventSlim captured = new(false);
+			CancellationTokenRegistration sentinel = default;
+			bool sentinelRegistered = false;
 			try
-			{
-				// A pool work item can block inside a user callback for as long as the iterator takes to resume.
-				// That resume itself needs a pool thread, so the callback has to run somewhere else.
-				Thread thread = new(static state => ((LinkedCancelWork)state!).Run())
-				{
-					IsBackground = true,
-				};
-				thread.Start(work);
-			}
-			catch (Exception ex) when (ex is NotSupportedException or OutOfMemoryException or ThreadStartException)
 			{
 				try
 				{
-					ThreadPool.QueueUserWorkItem(static state => ((LinkedCancelWork)state!).Run(), work);
+					// Last registration. Cancel invokes it first, after the registration list is no longer owned by the source.
+					sentinel = token.Register(static state => ((ManualResetEventSlim)state!).Set(), captured);
+					sentinelRegistered = true;
 				}
-				catch (Exception fallbackEx) when (fallbackEx is NotSupportedException or OutOfMemoryException)
+				catch (ObjectDisposedException)
 				{
-					// The worker never started, so nothing else will drop the pending count.
+					// The linked source is already gone, so there is no callback list left to capture.
 					this.CompleteCancel();
-					throw;
+					return;
+				}
+
+				LinkedCancelWork work = new(this, linked);
+				try
+				{
+					// A pool work item can block inside a user callback for as long as the iterator takes to resume.
+					// That resume itself needs a pool thread, so the callback has to run somewhere else.
+					Thread thread = new(static state => ((LinkedCancelWork)state!).Run())
+					{
+						IsBackground = true,
+					};
+					thread.Start(work);
+				}
+				catch (Exception ex) when (ex is NotSupportedException or OutOfMemoryException or ThreadStartException)
+				{
+					try
+					{
+						ThreadPool.QueueUserWorkItem(static state => ((LinkedCancelWork)state!).Run(), work);
+					}
+					catch (Exception fallbackEx) when (fallbackEx is NotSupportedException or OutOfMemoryException)
+					{
+						// The worker never started, so nothing else will drop the pending count.
+						this.CompleteCancel();
+						throw;
+					}
+				}
+
+				work.WaitUntilCaptured(captured);
+			}
+			finally
+			{
+				if (sentinelRegistered)
+				{
+					sentinel.Dispose();
 				}
 			}
-
-			work.WaitUntilObservable(token);
 		}
 
 		private bool TryGetObservedToken(out CancellationToken observed)
@@ -823,6 +857,24 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			}
 		}
 
+		/// <summary>
+		/// Cancels the compiler-linked token before an adopted request source runs its own callbacks.
+		/// </summary>
+		private void AttachToRequestCancel()
+		{
+			if (this.lease is null)
+			{
+				return;
+			}
+
+			// Keep this instance. A second method-group conversion is not guaranteed to match it in the list.
+			this.beforeRequestCancel = this.SignalLinkedBeforeRequestCallbacks;
+			this.lease.AttachBeforeCancel(this.beforeRequestCancel);
+		}
+
+		/// <summary>Entry point for <see cref="InboundRequestCancellation.AttachBeforeCancel"/>.</summary>
+		private void SignalLinkedBeforeRequestCallbacks() => this.SignalCompilerLinkedToken();
+
 		private void DisposeSource()
 		{
 			this.TakeWaitRegistration()?.Unregister(null);
@@ -836,6 +888,12 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			flag?.Dispose();
 			if (this.lease is not null)
 			{
+				if (this.beforeRequestCancel is not null)
+				{
+					this.lease.DetachBeforeCancel(this.beforeRequestCancel);
+					this.beforeRequestCancel = null;
+				}
+
 				this.lease.Release();
 			}
 			else if (this.ownsSource)
@@ -886,20 +944,20 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 				}
 			}
 
-			/// <summary>Blocks until <paramref name="token"/> is signaled or <see cref="Run"/> has finished.</summary>
-			/// <param name="token">The linked token. Its wait handle is signaled before callbacks run.</param>
-			internal void WaitUntilObservable(CancellationToken token)
+			/// <summary>Blocks until <paramref name="captured"/> is set or <see cref="Run"/> has finished.</summary>
+			/// <param name="captured">Set by the sentinel callback after the registration list has been taken.</param>
+			internal void WaitUntilCaptured(ManualResetEventSlim captured)
 			{
 				try
 				{
-					if (!IsCancellationRequested(token))
+					if (!captured.IsSet)
 					{
-						WaitHandle.WaitAny(new WaitHandle[] { token.WaitHandle, this.finished });
+						WaitHandle.WaitAny(new WaitHandle[] { captured.WaitHandle, this.finished });
 					}
 				}
 				catch (ObjectDisposedException)
 				{
-					// The linked source was disposed before its handle could be waited on.
+					// The linked source was disposed before the sentinel could run.
 				}
 			}
 		}
