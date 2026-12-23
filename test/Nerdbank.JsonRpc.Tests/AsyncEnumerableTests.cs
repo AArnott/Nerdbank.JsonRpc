@@ -2101,10 +2101,12 @@ public partial class AsyncEnumerableTests : TestBase
 					CancellationTokenSource capturedSource = owner.CapturedSource ?? throw new InvalidOperationException("The captured source is required to cancel during startup.");
 					ThreadPool.QueueUserWorkItem(static state => ((CancellationTokenSource)state!).Cancel(), capturedSource);
 					int callbackTimeout = TestBase.UnexpectedTimeout == Timeout.InfiniteTimeSpan ? Timeout.Infinite : (int)TestBase.UnexpectedTimeout.TotalMilliseconds;
+#pragma warning disable VSTHRD002 // GetAsyncEnumerator is synchronous, and startup must not return until the replacement callback is held.
 					if (!owner.CallbackEntered.Task.Wait(callbackTimeout, cancellationToken))
 					{
 						throw new TimeoutException("The linked callback did not start before the unexpected timeout.");
 					}
+#pragma warning restore VSTHRD002
 
 					DateTime deadline = TestBase.UnexpectedTimeout == Timeout.InfiniteTimeSpan ? DateTime.MaxValue : DateTime.UtcNow + TestBase.UnexpectedTimeout;
 					while (!owner.ReplacedList)
