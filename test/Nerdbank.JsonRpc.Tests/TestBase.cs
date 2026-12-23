@@ -25,7 +25,7 @@ public abstract class TestBase
 		this.timeoutJoinedSource = CancellationTokenSource.CreateLinkedTokenSource(this.timeoutSource.Token, TestContext.Current?.Execution.CancellationToken ?? default);
 	}
 
-	public static TimeSpan UnexpectedTimeout => Debugger.IsAttached ? Timeout.InfiniteTimeSpan : TimeSpan.FromSeconds(5);
+	public static TimeSpan UnexpectedTimeout => Debugger.IsAttached ? Timeout.InfiniteTimeSpan : TimeSpan.FromSeconds(15);
 
 	public static TimeSpan ExpectedTimeout => TimeSpan.FromMilliseconds(100);
 

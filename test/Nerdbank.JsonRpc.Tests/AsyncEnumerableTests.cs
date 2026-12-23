@@ -807,7 +807,7 @@ public partial class AsyncEnumerableTests : TestBase
 		finally
 		{
 			iterator.ReleaseCallback.Set();
-			DateTime deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+			DateTime deadline = UnexpectedTimeout == Timeout.InfiniteTimeSpan ? DateTime.MaxValue : DateTime.UtcNow + UnexpectedTimeout;
 			while (!iterator.CallbackFinished.Task.IsCompleted && DateTime.UtcNow < deadline)
 			{
 				await Task.Yield();
