@@ -2007,44 +2007,53 @@ public partial class AsyncEnumerableTests : TestBase
 
 #if NET
 		[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "Test-only lookup of the runtime callback list.")]
-		[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2072", Justification = "Test-only construction of an uninitialized callback list.")]
+		[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2072", Justification = "Test-only construction of a runtime-initialized callback list.")]
 #endif
 		internal static bool CanReplaceRegistrationList() => TryGetRegistrationsField() is not null;
 
 #if NET
 		[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "Test-only lookup of the runtime callback list.")]
-		[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2072", Justification = "Test-only construction of an uninitialized callback list.")]
+		[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2072", Justification = "Test-only construction of a runtime-initialized callback list.")]
 #endif
 		private static FieldInfo? TryGetRegistrationsField()
 		{
 			FieldInfo? field = typeof(CancellationTokenSource).GetField("_registrations", BindingFlags.Instance | BindingFlags.NonPublic)
 				?? typeof(CancellationTokenSource).GetField("_callbackPartitions", BindingFlags.Instance | BindingFlags.NonPublic);
-			if (field is null)
+			if (field is null || field.FieldType.IsArray)
 			{
+				// Partition arrays are not constructed here. The replacement tests skip that layout.
 				return null;
 			}
 
 			try
 			{
-				_ = CreateUninitialized(field.FieldType);
+				using CancellationTokenSource probe = new();
+				_ = CreateReplacementList(field.FieldType, probe);
 				return field;
 			}
-			catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PlatformNotSupportedException)
+			catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PlatformNotSupportedException or TargetInvocationException or MemberAccessException)
 			{
 				return null;
 			}
 		}
 
 #if NET
-		[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2067", Justification = "Test-only construction of an uninitialized callback list.")]
+		[System.Diagnostics.CodeAnalysis.DynamicDependency(System.Diagnostics.CodeAnalysis.DynamicallyAccessedMemberTypes.PublicConstructors | System.Diagnostics.CodeAnalysis.DynamicallyAccessedMemberTypes.NonPublicConstructors, "System.Threading.CancellationTokenSource.Registrations", "System.Private.CoreLib")]
+		[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2067", Justification = "Test-only construction of a runtime-initialized callback list.")]
+		[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2070", Justification = "Test-only lookup of the runtime callback-list constructor.")]
 #endif
-		private static object CreateUninitialized(Type type)
+		private static object CreateReplacementList(Type type, CancellationTokenSource source)
 		{
-#if NET
-			return RuntimeHelpers.GetUninitializedObject(type);
-#else
-			return System.Runtime.Serialization.FormatterServices.GetUninitializedObject(type);
-#endif
+			// GetUninitializedObject skips the runtime constructor, leaving Source null and the
+			// reserved callback ID at 0. A registration that lands on that object can throw
+			// NullReferenceException when it is disposed.
+			ConstructorInfo constructor = type.GetConstructor(
+				BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+				binder: null,
+				new[] { typeof(CancellationTokenSource) },
+				modifiers: null) ?? throw new NotSupportedException("The callback list type has no source constructor.");
+			return constructor.Invoke(new object[] { source })
+				?? throw new NotSupportedException("The callback list constructor returned null.");
 		}
 
 		private void MarkReplaced() => Volatile.Write(ref this.replaced, 1);
@@ -2142,11 +2151,11 @@ public partial class AsyncEnumerableTests : TestBase
 		/// <param name="prefetch">The prefetch token. The callback records whether this was still clear when it started waiting.</param>
 		/// <param name="registrationsField">The runtime field that stores the callback list.</param>
 #if NET
-		[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2072", Justification = "Test-only construction of an uninitialized callback list.")]
+		[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2072", Justification = "Test-only construction of a runtime-initialized callback list.")]
 #endif
 		private sealed class Hold(ReplacedRegistrationListIterator owner, CancellationTokenSource linked, CancellationToken prefetch, FieldInfo registrationsField)
 		{
-			private readonly object replacement = CreateUninitialized(registrationsField.FieldType);
+			private readonly object replacement = CreateReplacementList(registrationsField.FieldType, linked);
 
 			public void Register()
 			{
