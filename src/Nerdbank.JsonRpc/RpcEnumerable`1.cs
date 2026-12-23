@@ -363,14 +363,27 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 				return;
 			}
 
+			// A snapshot taken before the first callback is registered can be empty. A later waiter
+			// would then adopt a replacement list installed after Cancel detached the original.
+			// The seed gives the capture a list instance to track. It is a no-op and stays registered
+			// until cancellation runs it.
+			try
+			{
+				linked.Token.Register(static () => { });
+			}
+			catch (ObjectDisposedException)
+			{
+				// The iterator disposed the linked source before it could be observed.
+			}
+
+			// Remember the list before publishing the source. Cancellation that starts after publication
+			// can detach this instance, and a racing Register can install a different one.
+			this.linkedSnapshot = LinkedRegistrationList.Capture(linked);
+
 			// Publish before reading the cancel flag. The adopted-request hook reads this field and, on a miss,
 			// cancels the request source. HasCancelStarted is set before that hook runs. Writing the field
 			// first and then reading the flag means one of the two sides observes the other.
 			Interlocked.Exchange(ref this.compilerLinked, linked);
-
-			// Remember the list before cancellation can detach it. A later waiter that sees the
-			// flag already set would otherwise snapshot a replacement list and never observe the handoff.
-			this.linkedSnapshot = LinkedRegistrationList.Capture(linked);
 
 			bool catchUp;
 			lock (this.gate)
@@ -1038,12 +1051,7 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 #endif
 			internal static bool IsTaken(CancellationTokenSource linked, bool readable, ref object? list)
 			{
-				bool canceled;
-				try
-				{
-					canceled = linked.IsCancellationRequested;
-				}
-				catch (ObjectDisposedException)
+				if (!TryReadCancellation(linked, out bool canceled))
 				{
 					return true;
 				}
@@ -1105,12 +1113,7 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 #endif
 			internal static bool RegistrationsReleased(CancellationTokenSource linked)
 			{
-				bool canceled;
-				try
-				{
-					canceled = linked.IsCancellationRequested;
-				}
-				catch (ObjectDisposedException)
+				if (!TryReadCancellation(linked, out bool canceled))
 				{
 					return true;
 				}
@@ -1181,6 +1184,31 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 
 				field = registrationsField;
 				return state == 1;
+			}
+
+			/// <summary>
+			/// Reads whether <paramref name="linked"/> has been canceled.
+			/// </summary>
+			/// <param name="linked">The compiler-linked source.</param>
+			/// <param name="canceled">Receives the cancellation flag when the source is still usable.</param>
+			/// <returns><see langword="false"/> when <paramref name="linked"/> has been disposed.</returns>
+			/// <remarks>
+			/// <see cref="CancellationTokenSource.IsCancellationRequested"/> stays false after <see cref="CancellationTokenSource.Dispose()"/>
+			/// if cancellation never started. <see cref="CancellationTokenSource.Token"/> throws in that case, which ends the wait.
+			/// </remarks>
+			private static bool TryReadCancellation(CancellationTokenSource linked, out bool canceled)
+			{
+				try
+				{
+					_ = linked.Token;
+					canceled = linked.IsCancellationRequested;
+					return true;
+				}
+				catch (ObjectDisposedException)
+				{
+					canceled = true;
+					return false;
+				}
 			}
 
 			/// <summary>Gets a value indicating whether the cancellation wait handle has been signaled.</summary>
