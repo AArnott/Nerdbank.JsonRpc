@@ -252,6 +252,8 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 				// Wait until the token the iterator observes is canceled, not until its callbacks return,
 				// so a callback can block on disposal. A compiler-linked token is canceled before callbacks
 				// on the prefetch token; waiting on the prefetch wait handle instead lets disposal drop the link.
+				// The linked flag is also too early: Core sets it before it takes the callback list, and
+				// disposing the iterator in that window clears the list and drops the callbacks.
 				await cancellation.WaitUntilSignaledAsync().ConfigureAwait(false);
 				cancellation.DetachWait();
 				await inner.DisposeAsync().ConfigureAwait(false);
@@ -282,7 +284,9 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 		private RegisteredWaitHandle? waitRegistration;
 		private TaskCompletionSource<bool>? signaled;
 		private ManualResetEventSlim? linkedFlag;
+		private TaskCompletionSource<bool>? linkedCaptureWaiter;
 		private bool published;
+		private bool linkedRegistrationsCaptured;
 		private bool cancelScheduled;
 		private bool cancelFinished;
 		private int pendingCancels;
@@ -393,6 +397,10 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 		/// iterator captured, the iterator observes the linked token. <see cref="CancelCore"/> sets that linked
 		/// flag before prefetch-token callbacks run, without waiting for the linked callbacks themselves.
 		/// Waiting only for the prefetch wait handle lets an earlier callback hold that list while disposal drops the link.
+		/// The linked flag is not enough either. Core sets <see cref="CancellationToken.IsCancellationRequested"/>
+		/// and the wait handle before <see cref="CancellationTokenSource.Cancel()"/> takes the registration list.
+		/// Iterator disposal releases that linked source, and a dispose in that window clears the list so the
+		/// callbacks never run. This wait therefore ends only after the linked cancel has taken the list.
 		/// A disposed linked source ends this wait. Falling back to the prefetch token can hang, because a linked
 		/// callback may still be waiting for disposal and the prefetch source is canceled only after that callback returns.
 		/// A callback that blocks on <see cref="JsonRpc.Completion"/> still runs off the shutdown path because
@@ -407,9 +415,28 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			}
 
 			TaskCompletionSource<bool>? waiter = null;
+			bool waitForLinkedCapture = Volatile.Read(ref this.compilerLinked) is not null;
 			lock (this.gate)
 			{
-				if (this.published || this.released)
+				if (this.released)
+				{
+					return default;
+				}
+
+				if (waitForLinkedCapture)
+				{
+					// The flag can already be set while the registration list is still installed.
+					// Returning here lets DisposeAsync drop callbacks that Cancel has not taken yet.
+					if (this.linkedRegistrationsCaptured || !this.cancelScheduled)
+					{
+						return default;
+					}
+
+					this.linkedCaptureWaiter ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+					return new ValueTask(this.linkedCaptureWaiter.Task);
+				}
+
+				if (this.published)
 				{
 					return default;
 				}
@@ -610,8 +637,18 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 		private void SignalCompilerLinkedToken()
 		{
 			CancellationTokenSource? linked = Volatile.Read(ref this.compilerLinked);
-			if (linked is null || !TryReadToken(linked, out CancellationToken token) || IsCancellationRequested(token))
+			if (linked is null || !TryReadToken(linked, out CancellationToken token))
 			{
+				this.MarkLinkedRegistrationsCaptured();
+				return;
+			}
+
+			if (IsCancellationRequested(token))
+			{
+				// The flag is set before the list is taken. Returning here would let disposal
+				// clear that list while Cancel is still between those two steps.
+				this.WaitUntilLinkedRegistrationsReleased(linked);
+				this.MarkLinkedRegistrationsCaptured();
 				return;
 			}
 
@@ -621,6 +658,7 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			{
 				if (this.released)
 				{
+					this.MarkLinkedRegistrationsCaptured();
 					return;
 				}
 
@@ -650,6 +688,7 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 					// Release already dropped the event after the callbacks finished.
 				}
 
+				this.MarkLinkedRegistrationsCaptured();
 				return;
 			}
 
@@ -671,6 +710,50 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 				{
 					// Release already dropped the event after the callbacks finished.
 				}
+
+				this.MarkLinkedRegistrationsCaptured();
+			}
+		}
+
+		/// <summary>Releases disposal waiters once the linked cancel has taken the registration list.</summary>
+		private void MarkLinkedRegistrationsCaptured()
+		{
+			TaskCompletionSource<bool>? waiter;
+			lock (this.gate)
+			{
+				if (this.linkedRegistrationsCaptured)
+				{
+					return;
+				}
+
+				this.linkedRegistrationsCaptured = true;
+				waiter = this.linkedCaptureWaiter;
+			}
+
+			waiter?.TrySetResult(true);
+		}
+
+		/// <summary>
+		/// Blocks until <paramref name="linked"/> no longer owns its registration list, or the source is disposed.
+		/// </summary>
+		/// <param name="linked">The compiler-linked source whose cancellation has already been requested.</param>
+		/// <remarks>
+		/// Used when the linked flag is already set. The list can still be installed until
+		/// <see cref="CancellationTokenSource.Cancel()"/> takes it, and iterator disposal must not run before that.
+		/// </remarks>
+		private void WaitUntilLinkedRegistrationsReleased(CancellationTokenSource linked)
+		{
+			LinkedRegistrationList.Snapshot snapshot = LinkedRegistrationList.Capture(linked);
+			object? list = snapshot.List;
+			SpinWait spin = default;
+			while (!LinkedRegistrationList.IsTaken(linked, snapshot.Readable, ref list))
+			{
+				if (LinkedRegistrationList.RegistrationsReleased(linked))
+				{
+					return;
+				}
+
+				spin.SpinOnce();
 			}
 		}
 
@@ -995,6 +1078,45 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 
 				// The captured list is still installed, so Cancel has not taken it yet.
 				return false;
+			}
+
+			/// <summary>
+			/// Gets a value indicating whether <paramref name="linked"/> has already released its registration list.
+			/// </summary>
+			/// <param name="linked">The compiler-linked source.</param>
+			/// <returns>
+			/// <see langword="true"/> when cancellation has taken the list, or the source has been disposed.
+			/// A capture that starts after <see cref="CancellationTokenSource.Cancel()"/> can see a null field,
+			/// which <see cref="IsTaken"/> does not treat as a completed handoff.
+			/// </returns>
+#if NET
+			[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "Best-effort read of the runtime callback list. When the field is trimmed, the waiter falls back to the linked wait handle.")]
+#endif
+			internal static bool RegistrationsReleased(CancellationTokenSource linked)
+			{
+				bool canceled;
+				try
+				{
+					canceled = linked.IsCancellationRequested;
+				}
+				catch (ObjectDisposedException)
+				{
+					return true;
+				}
+
+				if (!canceled)
+				{
+					return false;
+				}
+
+				if (!TryReadList(linked, out object? current))
+				{
+					return IsSignaled(linked);
+				}
+
+				// Cancel replaces the field with null when it takes the list. A later registration
+				// runs immediately on a canceled token and does not reinstall that list.
+				return current is null && IsSignaled(linked);
 			}
 
 #if NET
