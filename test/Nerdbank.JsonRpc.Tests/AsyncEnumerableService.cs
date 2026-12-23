@@ -129,9 +129,6 @@ internal sealed class AsyncEnumerableService : IAsyncEnumerableService
 	/// <summary>Gets the signal the inline cancel callback waits on after resuming the iterator.</summary>
 	internal TaskCompletionSource<bool> InlineRelease { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-	/// <summary>Gets a value indicating whether the request token was already flagged when the linked wait threw.</summary>
-	internal bool InlineRequestWasCanceledAtThrow { get; private set; }
-
 	/// <summary>Gets the private token linked with the request by <see cref="GetPrefetchedAdoptedCatchUpSequenceAsync"/>.</summary>
 	internal CancellationTokenSource? CatchUpCaptured { get; private set; }
 
@@ -625,43 +622,27 @@ internal sealed class AsyncEnumerableService : IAsyncEnumerableService
 
 	/// <summary>
 	/// Awaits the compiler-linked token and resumes the iterator on the thread that cancels that token.
-	/// The callback then waits so the request token's own <see cref="CancellationTokenSource.Cancel()"/> has not run yet.
+	/// The callback then waits until the test has observed the error.
 	/// </summary>
 	private sealed class InlineLinkedCancelSequence(AsyncEnumerableService owner, CancellationToken captured) : IAsyncEnumerable<int>
 	{
 		/// <inheritdoc/>
 		public IAsyncEnumerator<int> GetAsyncEnumerator(CancellationToken cancellationToken = default)
-			=> this.Run(captured, cancellationToken).GetAsyncEnumerator(cancellationToken);
+			=> this.Run(captured).GetAsyncEnumerator(cancellationToken);
 
-		private async IAsyncEnumerable<int> Run(CancellationToken request, [EnumeratorCancellation] CancellationToken cancellationToken)
+		private async IAsyncEnumerable<int> Run([EnumeratorCancellation] CancellationToken cancellationToken)
 		{
-			await new InlineCancelWait(cancellationToken, request, owner, owner.InlineBlocked, owner.InlineRelease);
+			await new InlineCancelWait(cancellationToken, owner.InlineBlocked, owner.InlineRelease);
 			yield break;
 		}
 
-		private readonly struct InlineCancelWait(CancellationToken token, CancellationToken request, AsyncEnumerableService owner, TaskCompletionSource<bool> blocked, TaskCompletionSource<bool> release) : ICriticalNotifyCompletion
+		private readonly struct InlineCancelWait(CancellationToken token, TaskCompletionSource<bool> blocked, TaskCompletionSource<bool> release) : ICriticalNotifyCompletion
 		{
 			public bool IsCompleted => false;
 
 			public InlineCancelWait GetAwaiter() => this;
 
-			public void GetResult()
-			{
-				// Classification reads the request token as this throw propagates. It has to still be clear,
-				// or a filter that only checks the token flag would accept the error without HasCancelStarted.
-				bool flagged;
-				try
-				{
-					flagged = request.IsCancellationRequested;
-				}
-				catch (ObjectDisposedException)
-				{
-					flagged = true;
-				}
-
-				owner.InlineRequestWasCanceledAtThrow = flagged;
-				token.ThrowIfCancellationRequested();
-			}
+			public void GetResult() => token.ThrowIfCancellationRequested();
 
 			public void OnCompleted(Action continuation) => this.UnsafeOnCompleted(continuation);
 
@@ -673,7 +654,7 @@ internal sealed class AsyncEnumerableService : IAsyncEnumerableService
 						(Action resume, TaskCompletionSource<bool> gate) = ((Action, TaskCompletionSource<bool>))state!;
 						resume();
 #pragma warning disable VSTHRD002 // Keep the callback alive until the test has observed the error.
-						gate.Task.Wait(TimeSpan.FromSeconds(5));
+						gate.Task.Wait(TestBase.UnexpectedTimeout);
 #pragma warning restore VSTHRD002
 					},
 					(continuation, release));
