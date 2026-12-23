@@ -288,6 +288,7 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 		private TaskCompletionSource<bool>? linkedCaptureWaiter;
 		private bool published;
 		private bool linkedRegistrationsCaptured;
+		private bool linkedHandoffObserved;
 		private bool cancelScheduled;
 		private bool cancelFinished;
 		private int pendingCancels;
@@ -370,11 +371,15 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			// The seed itself can install a replacement if captured-token cancellation detaches the
 			// original list while Register is in progress. A capture after that race is not the list
 			// Cancel takes, and no later Cancel removes the replacement.
+			// Capture before sampling the flag. A clear flag after the capture means this list was
+			// still the installed identity. Sampling first leaves a window where cancellation detaches
+			// the original and a racing Register installs a replacement that a later capture would trust.
+			LinkedRegistrationList.Snapshot beforeSeed = LinkedRegistrationList.Capture(linked);
 			bool canceledBefore = !LinkedRegistrationList.TryReadCancellation(linked, out bool beforeFlag) || beforeFlag;
-			LinkedRegistrationList.Snapshot beforeSeed = default;
+			LinkedRegistrationList.Snapshot afterSeed = beforeSeed;
+			bool canceledAfter = canceledBefore;
 			if (!canceledBefore)
 			{
-				beforeSeed = LinkedRegistrationList.Capture(linked);
 				try
 				{
 					linked.Token.Register(static () => { });
@@ -383,10 +388,11 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 				{
 					// The iterator disposed the linked source before it could be observed.
 				}
+
+				afterSeed = LinkedRegistrationList.Capture(linked);
+				canceledAfter = !LinkedRegistrationList.TryReadCancellation(linked, out bool afterFlag) || afterFlag;
 			}
 
-			LinkedRegistrationList.Snapshot afterSeed = LinkedRegistrationList.Capture(linked);
-			bool canceledAfter = !LinkedRegistrationList.TryReadCancellation(linked, out bool afterFlag) || afterFlag;
 			if (!canceledBefore && !canceledAfter && afterSeed.Readable)
 			{
 				// The flag stayed clear across the seed, so this list is the one Cancel will take.
@@ -394,8 +400,8 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			}
 			else if (!canceledBefore && beforeSeed.Readable && beforeSeed.List is not null)
 			{
-				// Cancellation started during the seed. The list captured before that seed is still
-				// the pre-cancel identity, even if the seed installed a replacement afterward.
+				// The flag was clear immediately after this capture, so the list is the pre-cancel
+				// identity even if cancellation started during the seed and a replacement followed.
 				this.linkedSnapshot = beforeSeed.AsVerified();
 			}
 			else
@@ -403,6 +409,13 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 				// Cancellation started before a non-empty list was recorded. The list installed now
 				// may be a replacement, so later waiters must not treat it as the handoff identity.
 				this.linkedSnapshot = new LinkedRegistrationList.Snapshot(afterSeed.Readable, list: null, verified: false);
+			}
+
+			// A canceled source whose registration field is already empty has taken its list, or never
+			// had one. Remember that before a later callback installs a replacement that stays put.
+			if ((canceledBefore || canceledAfter) && LinkedRegistrationList.RegistrationsReleased(linked))
+			{
+				Volatile.Write(ref this.linkedHandoffObserved, true);
 			}
 
 			// Publish before reading the cancel flag. The adopted-request hook reads this field and, on a miss,
@@ -790,6 +803,11 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 		/// </remarks>
 		private void WaitUntilLinkedRegistrationsReleased(CancellationTokenSource linked)
 		{
+			if (Volatile.Read(ref this.linkedHandoffObserved))
+			{
+				return;
+			}
+
 			LinkedRegistrationList.Snapshot snapshot = this.linkedSnapshot.Readable
 				? this.linkedSnapshot
 				: LinkedRegistrationList.Capture(linked);
@@ -799,6 +817,8 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			{
 				spin.SpinOnce();
 			}
+
+			Volatile.Write(ref this.linkedHandoffObserved, true);
 		}
 
 		/// <summary>Starts <see cref="CancellationTokenSource.Cancel()"/> on its own thread and waits until its registration list has been taken.</summary>
@@ -1034,6 +1054,7 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 		private static class LinkedRegistrationList
 		{
 			private static readonly object Gate = new();
+			private static readonly object NoRegistrations = new();
 			private static FieldInfo? registrationsField;
 			private static int lookupState;
 
@@ -1263,9 +1284,9 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			/// <returns><see langword="true"/> when the original handoff is done or the source is gone.</returns>
 			/// <remarks>
 			/// The first list seen here may be the original list, still installed, or a replacement installed
-			/// after <see cref="CancellationTokenSource.Cancel()"/> detached the original. The original list
-			/// leaves the field. A replacement stays installed, so the wait also ends once cancellation has
-			/// completed. That completion check does not run callbacks.
+			/// after <see cref="CancellationTokenSource.Cancel()"/> detached the original. The wait ends when
+			/// that field becomes null or a different list, and it does not wait for callbacks.
+			/// A null observation is remembered, because a replacement installed afterward stays in the field.
 			/// </remarks>
 #if NET
 			[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "Best-effort read of the runtime callback list. When the field is trimmed, the waiter falls back to the linked wait handle.")]
@@ -1294,49 +1315,31 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 
 				if (current is null)
 				{
+					// Remember the empty field. A callback can install a replacement afterward,
+					// and that replacement is not the list Cancel still has to take.
+					list = NoRegistrations;
+					return IsSignaled(linked);
+				}
+
+				if (ReferenceEquals(list, NoRegistrations))
+				{
+					// The field was empty after cancellation started. This list arrived later.
 					return IsSignaled(linked);
 				}
 
 				if (list is null)
 				{
+					// The first list seen after cancellation may be the original, still installed,
+					// or a replacement installed after the original was detached. Remember it only
+					// long enough to notice the field change. Do not wait for callbacks.
 					list = current;
-				}
-				else if (!ReferenceEquals(current, list))
-				{
-					return IsSignaled(linked);
+					return false;
 				}
 
-				// A replacement installed after the detach stays in the field. Cancellation completion
-				// means the original list was already taken, even though that replacement remains.
-				return IsCancellationCompleted(linked);
-			}
-
-			/// <summary>Gets a value indicating whether <paramref name="linked"/> has finished running cancellation.</summary>
-			/// <param name="linked">The compiler-linked source.</param>
-			/// <returns><see langword="true"/> when cancellation has completed or the completion state cannot be read.</returns>
-			/// <remarks>
-			/// This observes completion. It does not invoke callbacks. A missing completion property is treated
-			/// as completed only after the registration field has already been checked by the caller.
-			/// </remarks>
-#if NET
-			[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "Best-effort read of cancellation completion. When the property is trimmed, an unverified wait keeps polling the registration field.")]
-#endif
-			private static bool IsCancellationCompleted(CancellationTokenSource linked)
-			{
-				try
-				{
-					PropertyInfo? property = typeof(CancellationTokenSource).GetProperty("IsCancellationCompleted", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-					if (property?.GetValue(linked) is bool completed)
-					{
-						return completed;
-					}
-				}
-				catch (Exception ex) when (ex is ObjectDisposedException or TargetException or TargetInvocationException or MethodAccessException)
-				{
-					return true;
-				}
-
-				return false;
+				// A different list means the one observed after cancellation is no longer installed.
+				// The original handoff is done even if a replacement remains. Waiting for callbacks
+				// would deadlock a callback that is itself waiting for the prefetch token.
+				return !ReferenceEquals(current, list) && IsSignaled(linked);
 			}
 
 			/// <summary>Gets a value indicating whether the cancellation wait handle has been signaled.</summary>
@@ -1440,6 +1443,11 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			/// </remarks>
 			internal void WaitUntilListTaken(LinkedRegistrationList.Snapshot snapshot)
 			{
+				if (Volatile.Read(ref this.owner.linkedHandoffObserved))
+				{
+					return;
+				}
+
 				object? list = snapshot.List;
 				try
 				{
@@ -1463,6 +1471,8 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 				{
 					// IsTaken already treats a disposed linked source as a completed wait.
 				}
+
+				Volatile.Write(ref this.owner.linkedHandoffObserved, true);
 			}
 		}
 	}
