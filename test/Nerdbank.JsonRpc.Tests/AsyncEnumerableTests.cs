@@ -1416,6 +1416,54 @@ public partial class AsyncEnumerableTests : TestBase
 	}
 
 	/// <summary>
+	/// Canceling the captured token cancels the compiler-linked source without scheduling the prefetch cancel.
+	/// Iterator disposal still has to leave that linked callback invoked.
+	/// </summary>
+	/// <returns>A task representing the test.</returns>
+	[Test]
+	public async Task CapturedCancelDoesNotDropLinkedCallbackDuringDisposal()
+	{
+		using CancellationTokenSource captured = new();
+		using CancellationTokenSource prefetch = CancellationTokenSource.CreateLinkedTokenSource(this.TimeoutToken);
+		CapturedCancelDisposalIterator iterator = new();
+		IAsyncEnumerable<int> prefetched = await iterator.Produce(captured.Token).WithPrefetchAsync(1, prefetch.Token);
+		if (iterator.Linked is null)
+		{
+			Skip.Test("The compiler-linked cancellation source is not visible to this test.");
+		}
+
+		IAsyncEnumerator<int> enumerator = prefetched.GetAsyncEnumerator(this.TimeoutToken);
+		bool disposed = false;
+		try
+		{
+			Assert.True(await enumerator.MoveNextAsync());
+			Task cancel = Task.Run(captured.Cancel);
+			while (!iterator.Linked.IsCancellationRequested)
+			{
+				this.TimeoutToken.ThrowIfCancellationRequested();
+				await Task.Yield();
+			}
+
+			// Compiler iterator disposal joins the linking registration that is running this cancel.
+			// Holding the callback across that disposal would wait for a release this test has not given yet.
+			await enumerator.DisposeAsync().AsTask().WithCancellation(this.TimeoutToken);
+			disposed = true;
+			await iterator.CallbackFinished.Task.WithCancellation(this.TimeoutToken);
+			await cancel.WithCancellation(this.TimeoutToken);
+			Assert.False(this.TimeoutToken.IsCancellationRequested);
+			Assert.True(captured.IsCancellationRequested);
+			Assert.False(prefetch.IsCancellationRequested);
+		}
+		finally
+		{
+			if (!disposed)
+			{
+				await enumerator.DisposeAsync();
+			}
+		}
+	}
+
+	/// <summary>
 	/// Canceling a prefetched call leaves the prefetch token readable from a linked callback that outlives disposal.
 	/// The callback is released only after the argument enumerator's disposal has returned.
 	/// Covers both wire encodings.
@@ -2667,6 +2715,49 @@ public partial class AsyncEnumerableTests : TestBase
 			this.Blocked.TrySetResult(true);
 			cancellationToken.WaitHandle.WaitOne();
 			throw new OperationCanceledException(cancellationToken);
+		}
+	}
+
+	/// <summary>
+	/// Registers a linked-token callback that records when captured-token cancellation reaches it.
+	/// </summary>
+	private sealed class CapturedCancelDisposalIterator
+	{
+		internal CancellationTokenSource? Linked { get; private set; }
+
+		internal TaskCompletionSource<bool> CallbackFinished { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+		public IAsyncEnumerable<int> Produce(CancellationToken captured) => new Enumerable(this, captured);
+
+		private async IAsyncEnumerable<int> Run([EnumeratorCancellation] CancellationToken cancellationToken)
+		{
+			yield return 1;
+			await Task.Delay(Timeout.Infinite, cancellationToken).ConfigureAwait(false);
+		}
+
+		private void RecordCallback() => this.CallbackFinished.TrySetResult(true);
+
+		private sealed class Enumerable(CapturedCancelDisposalIterator owner, CancellationToken captured) : IAsyncEnumerable<int>
+		{
+			public IAsyncEnumerator<int> GetAsyncEnumerator(CancellationToken cancellationToken = default)
+			{
+				IAsyncEnumerator<int> inner = owner.Run(captured).GetAsyncEnumerator(cancellationToken);
+				owner.Linked = TryGetCompilerLinkedSource(inner);
+				owner.Linked?.Token.Register(owner.RecordCallback);
+				return inner;
+			}
+
+#if NET
+			[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Test-only lookup of the C# compiler's <>x__combinedTokens field.")]
+			[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "Test-only lookup of the C# compiler's <>x__combinedTokens field.")]
+#endif
+			private static CancellationTokenSource? TryGetCompilerLinkedSource(object enumerator)
+			{
+				FieldInfo? field = enumerator.GetType().GetField(
+					"<>x__combinedTokens",
+					BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+				return field?.GetValue(enumerator) as CancellationTokenSource;
+			}
 		}
 	}
 
