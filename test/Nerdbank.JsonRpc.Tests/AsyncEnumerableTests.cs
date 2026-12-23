@@ -870,6 +870,69 @@ public partial class AsyncEnumerableTests : TestBase
 	}
 
 	/// <summary>
+	/// Captured-token cancellation can detach the compiler-linked list while the enumerator is starting.
+	/// A registration that lands after that detach must not become the list prefetch waits to see removed.
+	/// </summary>
+	/// <returns>A task representing the test.</returns>
+	[Test]
+	public async Task CapturedCancelDuringEnumeratorStartDoesNotDeadlock()
+	{
+		if (!ReplacedRegistrationListIterator.CanReplaceRegistrationList())
+		{
+			Skip.Test("The runtime callback list is not visible to this test.");
+		}
+
+		// captured.Cancel races enumerator startup. The startup registration can observe that
+		// cancellation and install a new list. The linked callback waits for the prefetch token,
+		// so the callback is released without waiting for registration to be announced: an already
+		// canceled token runs that callback before Register returns.
+		for (int i = 0; i < 200; i++)
+		{
+			using CancellationTokenSource captured = new();
+			using CancellationTokenSource prefetch = CancellationTokenSource.CreateLinkedTokenSource(this.TimeoutToken);
+			using ManualResetEventSlim startCancel = new(false);
+			ReplacedRegistrationListIterator iterator = new();
+			Task capturedCancel = Task.Run(() =>
+			{
+				startCancel.Wait();
+				captured.Cancel();
+			});
+			startCancel.Set();
+
+			// Startup catch-up can spin on the test thread if the snapshot tracks a replacement list.
+			// Starting prefetch on the thread pool lets the timeout observe that hang.
+			Task<IAsyncEnumerable<int>> prefetchTask = Task.Run(() => iterator.Produce(captured.Token).WithPrefetchAsync(1, prefetch.Token).AsTask());
+			try
+			{
+				Task prefetchCancel = Task.Run(prefetch.Cancel);
+				iterator.ReleaseCallback.Set();
+				await prefetchCancel.WithCancellation(this.TimeoutToken);
+				await capturedCancel.WithCancellation(this.TimeoutToken);
+				await Assert.ThrowsAnyAsync<OperationCanceledException>(() => prefetchTask.WithCancellation(this.TimeoutToken));
+				Assert.False(this.TimeoutToken.IsCancellationRequested);
+				if (iterator.Registered.Task.IsCompleted)
+				{
+					await iterator.CallbackFinished.Task.WithCancellation(this.TimeoutToken);
+				}
+			}
+			finally
+			{
+				iterator.ReleaseCallback.Set();
+				if (iterator.Registered.Task.IsCompleted)
+				{
+					DateTime deadline = UnexpectedTimeout == Timeout.InfiniteTimeSpan ? DateTime.MaxValue : DateTime.UtcNow + UnexpectedTimeout;
+					while (!iterator.CallbackFinished.Task.IsCompleted && DateTime.UtcNow < deadline)
+					{
+						await Task.Yield();
+					}
+				}
+
+				iterator.ReleaseCallback.Dispose();
+			}
+		}
+	}
+
+	/// <summary>
 	/// Cancellation can start before the iterator registers a linked-token callback.
 	/// That callback may wait for the prefetch token, so an empty capture must not look like a completed handoff.
 	/// </summary>
