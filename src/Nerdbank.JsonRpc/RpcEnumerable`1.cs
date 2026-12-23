@@ -284,6 +284,7 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 		private RegisteredWaitHandle? waitRegistration;
 		private TaskCompletionSource<bool>? signaled;
 		private ManualResetEventSlim? linkedFlag;
+		private LinkedRegistrationList.Snapshot linkedSnapshot;
 		private TaskCompletionSource<bool>? linkedCaptureWaiter;
 		private bool published;
 		private bool linkedRegistrationsCaptured;
@@ -367,6 +368,10 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			// first and then reading the flag means one of the two sides observes the other.
 			Interlocked.Exchange(ref this.compilerLinked, linked);
 
+			// Remember the list before cancellation can detach it. A later waiter that sees the
+			// flag already set would otherwise snapshot a replacement list and never observe the handoff.
+			this.linkedSnapshot = LinkedRegistrationList.Capture(linked);
+
 			bool catchUp;
 			lock (this.gate)
 			{
@@ -427,7 +432,11 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 				{
 					// The flag can already be set while the registration list is still installed.
 					// Returning here lets DisposeAsync drop callbacks that Cancel has not taken yet.
-					if (this.linkedRegistrationsCaptured || !this.cancelScheduled)
+					// An adopted request cancels through SignalLinkedBeforeRequestCallbacks and does not
+					// set cancelScheduled. HasCancelStarted covers that path. A linked cancel already
+					// in progress has installed linkedFlag.
+					bool cancelPending = this.cancelScheduled || this.linkedFlag is not null || this.lease is { HasCancelStarted: true };
+					if (this.linkedRegistrationsCaptured || !cancelPending)
 					{
 						return default;
 					}
@@ -743,7 +752,9 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 		/// </remarks>
 		private void WaitUntilLinkedRegistrationsReleased(CancellationTokenSource linked)
 		{
-			LinkedRegistrationList.Snapshot snapshot = LinkedRegistrationList.Capture(linked);
+			LinkedRegistrationList.Snapshot snapshot = this.linkedSnapshot.Readable
+				? this.linkedSnapshot
+				: LinkedRegistrationList.Capture(linked);
 			object? list = snapshot.List;
 			SpinWait spin = default;
 			while (!LinkedRegistrationList.IsTaken(linked, snapshot.Readable, ref list))
@@ -1111,11 +1122,12 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 
 				if (!TryReadList(linked, out object? current))
 				{
-					return IsSignaled(linked);
+					// A failed read is not a completed handoff.
+					return false;
 				}
 
 				// Cancel replaces the field with null when it takes the list. A later registration
-				// runs immediately on a canceled token and does not reinstall that list.
+				// can install a different list, which IsTaken recognizes when the original instance was captured.
 				return current is null && IsSignaled(linked);
 			}
 
@@ -1254,10 +1266,14 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			}
 
 			/// <summary>
-			/// Blocks until <see cref="CancellationTokenSource.Cancel()"/> has taken the registration list,
-			/// or <see cref="Run"/> has finished.
+			/// Blocks until <see cref="CancellationTokenSource.Cancel()"/> has taken the registration list.
 			/// </summary>
 			/// <param name="snapshot">The list captured before the worker calls <see cref="Run"/>.</param>
+			/// <remarks>
+			/// Another cancellation can win after this worker has seen the flag clear and then pause
+			/// before it detaches the registration list. This worker's <see cref="CancellationTokenSource.Cancel()"/>
+			/// returns without running callbacks in that window, so its completion is not the handoff.
+			/// </remarks>
 			internal void WaitUntilListTaken(LinkedRegistrationList.Snapshot snapshot)
 			{
 				object? list = snapshot.List;
@@ -1265,15 +1281,28 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 				{
 					while (!LinkedRegistrationList.IsTaken(this.linked, snapshot.Readable, ref list))
 					{
-						if (this.finished.WaitOne(1))
+						if (LinkedRegistrationList.RegistrationsReleased(this.linked))
 						{
 							return;
+						}
+
+						// The other cancellation still owns the handoff. Poll until it takes the list
+						// or the source is disposed. This worker finishing does not mean that happened.
+						try
+						{
+							this.finished.WaitOne(1);
+						}
+						catch (ObjectDisposedException)
+						{
+							// The losing worker can finish and release this event before the winner
+							// detaches the list. Keep waiting for that handoff.
+							Thread.Sleep(1);
 						}
 					}
 				}
 				catch (ObjectDisposedException)
 				{
-					// The worker finished and released this event, or the linked source was disposed.
+					// IsTaken already treats a disposed linked source as a completed wait.
 				}
 			}
 		}
