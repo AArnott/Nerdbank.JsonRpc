@@ -412,10 +412,16 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			}
 
 			// A canceled source whose registration field is already empty has taken its list, or never
-			// had one. Remember that before a later callback installs a replacement that stays put.
-			if ((canceledBefore || canceledAfter) && LinkedRegistrationList.RegistrationsReleased(linked))
+			// had one. A replacement installed after that handoff stays in the field and has no callbacks
+			// left for Cancel to invoke. Remember either observation before a later waiter treats that
+			// replacement as the list Cancel still has to take.
+			if (canceledBefore || canceledAfter)
 			{
-				Volatile.Write(ref this.linkedHandoffObserved, true);
+				object? observedList = this.linkedSnapshot.List;
+				if (LinkedRegistrationList.HasHandedOff(linked, this.linkedSnapshot, ref observedList))
+				{
+					Volatile.Write(ref this.linkedHandoffObserved, true);
+				}
 			}
 
 			// Publish before reading the cancel flag. The adopted-request hook reads this field and, on a miss,
@@ -1056,6 +1062,7 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			private static readonly object Gate = new();
 			private static readonly object NoRegistrations = new();
 			private static FieldInfo? registrationsField;
+			private static FieldInfo? callbacksField;
 			private static int lookupState;
 
 			/// <summary>Reads the registration list before cancellation detaches it.</summary>
@@ -1245,6 +1252,35 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 				}
 			}
 
+			/// <summary>
+			/// Reads whether <paramref name="list"/> has no callbacks left for <see cref="CancellationTokenSource.Cancel()"/> to invoke.
+			/// </summary>
+			/// <param name="list">The registration list currently stored on the linked source.</param>
+			/// <param name="empty">Receives whether the callback chain is empty when the chain can be read.</param>
+			/// <returns><see langword="true"/> when the callback chain was read.</returns>
+#if NET
+			[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "Best-effort read of the runtime callback chain. When the field is trimmed, the waiter keeps tracking list identity.")]
+#endif
+			private static bool TryReadCallbacksEmpty(object list, out bool empty)
+			{
+				empty = false;
+				FieldInfo? field = callbacksField;
+				if (field is null)
+				{
+					return false;
+				}
+
+				try
+				{
+					empty = field.GetValue(list) is null;
+					return true;
+				}
+				catch (Exception ex) when (ex is FieldAccessException or TargetException or NotSupportedException or ArgumentException)
+				{
+					return false;
+				}
+			}
+
 #if NET
 			[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "Best-effort lookup of the runtime callback list. When the field is trimmed, the waiter falls back to the linked wait handle.")]
 #endif
@@ -1264,6 +1300,7 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 							// wait-handle fallback instead.
 							registrationsField = typeof(CancellationTokenSource).GetField("_registrations", BindingFlags.Instance | BindingFlags.NonPublic)
 								?? typeof(CancellationTokenSource).GetField("_callbackPartitions", BindingFlags.Instance | BindingFlags.NonPublic);
+							callbacksField = registrationsField?.FieldType.GetField("Callbacks", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
 							Volatile.Write(ref lookupState, registrationsField is null ? 2 : 1);
 						}
 					}
@@ -1287,6 +1324,8 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			/// after <see cref="CancellationTokenSource.Cancel()"/> detached the original. The wait ends when
 			/// that field becomes null or a different list, and it does not wait for callbacks.
 			/// A null observation is remembered, because a replacement installed afterward stays in the field.
+			/// Cancel invokes callbacks only after it detaches the list, so an installed list whose callback
+			/// chain is already empty is not the list Cancel still has to take.
 			/// </remarks>
 #if NET
 			[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "Best-effort read of the runtime callback list. When the field is trimmed, the waiter falls back to the linked wait handle.")]
@@ -1324,6 +1363,14 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 				if (ReferenceEquals(list, NoRegistrations))
 				{
 					// The field was empty after cancellation started. This list arrived later.
+					return IsSignaled(linked);
+				}
+
+				if (TryReadCallbacksEmpty(current, out bool callbacksEmpty) && callbacksEmpty)
+				{
+					// The original list still holds its callbacks until Cancel detaches it.
+					// An installed list with an empty callback chain was published after that detach,
+					// and no later Cancel removes it. Waiting for the field to change would hang.
 					return IsSignaled(linked);
 				}
 
