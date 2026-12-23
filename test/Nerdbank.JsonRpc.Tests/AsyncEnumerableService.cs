@@ -654,7 +654,7 @@ internal sealed class AsyncEnumerableService : IAsyncEnumerableService
 						(Action resume, TaskCompletionSource<bool> gate) = ((Action, TaskCompletionSource<bool>))state!;
 						resume();
 #pragma warning disable VSTHRD002 // Keep the callback alive until the test has observed the error.
-						gate.Task.Wait(TimeSpan.FromSeconds(5));
+						gate.Task.Wait(TestBase.UnexpectedTimeout);
 #pragma warning restore VSTHRD002
 					},
 					(continuation, release));
