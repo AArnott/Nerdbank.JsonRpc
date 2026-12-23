@@ -2065,7 +2065,13 @@ public partial class AsyncEnumerableTests : TestBase
 					// An already-canceled token runs the holding callback before Register returns.
 					// Keep that callback off this thread so MoveNext can stay pending on the prefetch token.
 					ThreadPool.QueueUserWorkItem(static state => ((ReplacedRegistrationListIterator)state!).Registration!.Register(), this);
-					await this.CallbackEntered.Task.WaitAsync(TestBase.UnexpectedTimeout, CancellationToken.None).ConfigureAwait(false);
+					Task completed = await Task.WhenAny(this.CallbackEntered.Task, Task.Delay(TestBase.UnexpectedTimeout, CancellationToken.None)).ConfigureAwait(false);
+					if (completed != this.CallbackEntered.Task)
+					{
+						throw new TimeoutException("The linked callback did not start before the unexpected timeout.");
+					}
+
+					await this.CallbackEntered.Task.ConfigureAwait(false);
 				}
 				else
 				{
