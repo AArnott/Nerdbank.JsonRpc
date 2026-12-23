@@ -9,6 +9,8 @@
 
   <Import Project="AOT.props"
           Condition="'$(IsTestProject)' == 'true' and '$(PublishNativeAOTTests)' == 'true' and '$(TargetFramework)' != '' and $([MSBuild]::IsTargetFrameworkCompatible('$(TargetFramework)', 'net8.0'))" />
+  <Import Project="$(MSBuildThisFileDirectory)..\src\Nerdbank.JsonRpc\buildTransitive\Nerdbank.JsonRpc.targets"
+          Condition="'$(NativeAOT)' == 'true' or '$(PublishAot)' == 'true'" />
 
   <PropertyGroup Condition="'$(NativeAOT)' == 'true' and '$(PublishNativeAOTTests)' == 'true'">
     <NoWarn>$(NoWarn);IL2104;IL3053</NoWarn>

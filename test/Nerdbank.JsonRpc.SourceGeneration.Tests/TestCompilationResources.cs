@@ -14,10 +14,16 @@ using PolyType;
 
 internal static class TestCompilationResources
 {
-	internal static ReferenceAssemblies Net10 { get; } = new(
+	internal static ReferenceAssemblies CurrentFramework { get; } = new(
+#if NET11_0_OR_GREATER
+		"net11.0",
+		new PackageIdentity("Microsoft.NETCore.App.Ref", "11.0.0"),
+		Path.Combine("ref", "net11.0"));
+#else
 		"net10.0",
 		new PackageIdentity("Microsoft.NETCore.App.Ref", "10.0.0"),
 		Path.Combine("ref", "net10.0"));
+#endif
 
 	internal static CSharpParseOptions ParseOptions { get; } = new(LanguageVersion.Preview);
 
@@ -35,7 +41,7 @@ internal static class TestCompilationResources
 		PolyTypeReference,
 	];
 
-	private static Task<ImmutableArray<MetadataReference>> FrameworkReferences { get; } = Net10.ResolveAsync(LanguageNames.CSharp, CancellationToken.None);
+	private static Task<ImmutableArray<MetadataReference>> FrameworkReferences { get; } = CurrentFramework.ResolveAsync(LanguageNames.CSharp, CancellationToken.None);
 
 	private static Task<ImmutableArray<MetadataReference>> ContractReferences { get; } = CreateContractReferencesAsync();
 

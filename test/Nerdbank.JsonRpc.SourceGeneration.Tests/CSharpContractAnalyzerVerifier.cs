@@ -25,7 +25,7 @@ internal static class CSharpContractAnalyzerVerifier
 		Test test = new()
 		{
 			TestCode = source,
-			ReferenceAssemblies = TestCompilationResources.Net10,
+			ReferenceAssemblies = TestCompilationResources.CurrentFramework,
 		};
 		if (includeLibrary)
 		{

@@ -40,7 +40,7 @@ internal static class CSharpBrokeredServiceAnalyzerVerifier
 		Test test = new()
 		{
 			TestCode = includeContracts ? Contracts + Environment.NewLine + source : source,
-			ReferenceAssemblies = TestCompilationResources.Net10,
+			ReferenceAssemblies = TestCompilationResources.CurrentFramework,
 		};
 		test.MarkupOptions = MarkupOptions.UseFirstDescriptor;
 		test.DisabledDiagnostics.Add(diagnosticId == "NBJSONRPC004" ? "NBJSONRPC005" : "NBJSONRPC004");

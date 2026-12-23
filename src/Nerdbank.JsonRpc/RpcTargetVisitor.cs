@@ -387,7 +387,7 @@ internal class RpcTargetVisitor : TypeShapeVisitor
 					response = null;
 				}
 			}
-			catch (OperationCanceledException ex) when (dispatch.CancellationToken.IsCancellationRequested && dispatch.Request.Id is RequestId id)
+			catch (OperationCanceledException ex) when (dispatch.IsCancellationInProgress() && dispatch.Request.Id is RequestId id)
 			{
 				dispatch.JsonRpc.LogApplicationError(ex, dispatch);
 				response = new JsonRpcError
