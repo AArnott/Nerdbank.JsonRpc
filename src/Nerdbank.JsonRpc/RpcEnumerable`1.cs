@@ -1063,6 +1063,7 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			private static readonly object NoRegistrations = new();
 			private static FieldInfo? registrationsField;
 			private static FieldInfo? callbacksField;
+			private static FieldInfo? partitionCallbacksField;
 			private static int lookupState;
 
 			/// <summary>Reads the registration list before cancellation detaches it.</summary>
@@ -1259,19 +1260,42 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			/// <param name="empty">Receives whether the callback chain is empty when the chain can be read.</param>
 			/// <returns><see langword="true"/> when the callback chain was read.</returns>
 #if NET
-			[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "Best-effort read of the runtime callback chain. The nested registration type is preserved so this field stays readable in trimmed and NativeAOT apps.")]
+			[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "Best-effort read of the runtime callback chain. The nested registration type is preserved so this field stays readable in trimmed and NativeAOT apps. Partition callback chains are read when that older layout is present.")]
 #endif
 			private static bool TryReadCallbacksEmpty(object list, out bool empty)
 			{
 				empty = false;
-				FieldInfo? field = callbacksField;
-				if (field is null)
-				{
-					return false;
-				}
-
 				try
 				{
+					if (list is Array partitions)
+					{
+						// .NET Core 3.1 and .NET 5 store one callback chain on each partition.
+						// The array itself has no Callbacks field, and a replacement array stays installed.
+						FieldInfo? partitionField = partitionCallbacksField;
+						if (partitionField is null)
+						{
+							return false;
+						}
+
+						foreach (object? partition in partitions)
+						{
+							if (partition is not null && partitionField.GetValue(partition) is not null)
+							{
+								empty = false;
+								return true;
+							}
+						}
+
+						empty = true;
+						return true;
+					}
+
+					FieldInfo? field = callbacksField;
+					if (field is null)
+					{
+						return false;
+					}
+
 					empty = field.GetValue(list) is null;
 					return true;
 				}
@@ -1284,6 +1308,8 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 #if NET
 			// NativeAOT keeps a field looked up on FieldType only when the nested type is preserved.
 			// Without Callbacks, an unverified waiter cannot tell a replacement list from the original.
+			// .NET Core 3.1 and .NET 5 use _callbackPartitions and CallbackPartition. Those members are
+			// absent on current NativeAOT runtimes, so the lookup below finds them only when they exist.
 			[System.Diagnostics.CodeAnalysis.DynamicDependency("_registrations", typeof(CancellationTokenSource))]
 			[System.Diagnostics.CodeAnalysis.DynamicDependency("Callbacks", "System.Threading.CancellationTokenSource.Registrations", "System.Private.CoreLib")]
 			[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "Best-effort lookup of the runtime callback list. When the field is trimmed, the waiter falls back to the linked wait handle.")]
@@ -1309,7 +1335,14 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 							// The nested type name does, and Callbacks is what distinguishes a replacement list.
 							Type? registrationsType = typeof(CancellationTokenSource).GetNestedType("Registrations", BindingFlags.NonPublic);
 							callbacksField = registrationsType?.GetField("Callbacks", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
-								?? registrationsField?.FieldType.GetField("Callbacks", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+								?? (registrationsField?.FieldType.IsArray == true
+									? null
+									: registrationsField?.FieldType.GetField("Callbacks", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic));
+
+							// .NET Core 3.1 and .NET 5 keep Callbacks on each partition, not on the array.
+							Type? partitionType = typeof(CancellationTokenSource).GetNestedType("CallbackPartition", BindingFlags.NonPublic)
+								?? registrationsField?.FieldType.GetElementType();
+							partitionCallbacksField = partitionType?.GetField("Callbacks", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
 							Volatile.Write(ref lookupState, registrationsField is null ? 2 : 1);
 						}
 					}

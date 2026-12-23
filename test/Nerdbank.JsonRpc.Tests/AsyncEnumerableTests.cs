@@ -780,9 +780,9 @@ public partial class AsyncEnumerableTests : TestBase
 		}
 
 		// The callback installs the replacement and then holds cancellation open until this test has
-		// observed that list. Prefetch cannot finish while the callback is held, so the observation
-		// does not race completion. A waiter that requires the field to become null stays stuck after
-		// the callback is released, because the replacement remains installed.
+		// observed that list. The iterator stays pending on the owned prefetch token, and that token
+		// has to cancel while the callback is still held. A waiter that requires the field to become
+		// null stays stuck, because the replacement remains installed.
 		using CancellationTokenSource captured = new();
 		using CancellationTokenSource prefetch = CancellationTokenSource.CreateLinkedTokenSource(this.TimeoutToken);
 		ReplacedRegistrationListIterator iterator = new();
@@ -794,11 +794,11 @@ public partial class AsyncEnumerableTests : TestBase
 			while (!iterator.ReplacedList)
 			{
 				this.TimeoutToken.ThrowIfCancellationRequested();
-				Assert.False(prefetchTask.IsCompleted);
 				await Task.Yield();
 			}
 
-			Assert.False(prefetchTask.IsCompleted);
+			await this.WaitForOwnedPrefetchCancelAsync(iterator);
+			Assert.False(iterator.CallbackFinished.Task.IsCompleted);
 			iterator.ReleaseCallback.Set();
 			await Assert.ThrowsAnyAsync<OperationCanceledException>(() => prefetchTask.WithCancellation(this.TimeoutToken));
 			Assert.False(this.TimeoutToken.IsCancellationRequested);
@@ -946,8 +946,10 @@ public partial class AsyncEnumerableTests : TestBase
 		}
 
 		// Cancel before the enumerator starts so the startup snapshot cannot be verified.
-		// The linked callback installs a replacement list and holds. Prefetch cancellation
-		// has to return while that callback is still running.
+		// The linked callback installs a replacement list and holds. The iterator stays pending
+		// until its owned prefetch token is canceled, and that cancel has to finish while the
+		// callback is still running. Iterator disposal joins the held callback, so the prefetch
+		// task is awaited after the callback is released.
 		using CancellationTokenSource captured = new();
 		using CancellationTokenSource prefetch = CancellationTokenSource.CreateLinkedTokenSource(this.TimeoutToken);
 		ReplacedRegistrationListIterator iterator = new();
@@ -968,6 +970,7 @@ public partial class AsyncEnumerableTests : TestBase
 			Assert.False(iterator.CallbackFinished.Task.IsCompleted);
 			Task prefetchCancel = Task.Run(prefetch.Cancel);
 			await prefetchCancel.WithCancellation(this.TimeoutToken);
+			await this.WaitForOwnedPrefetchCancelAsync(iterator);
 			Assert.False(iterator.CallbackFinished.Task.IsCompleted);
 			Assert.False(this.TimeoutToken.IsCancellationRequested);
 
@@ -1007,6 +1010,7 @@ public partial class AsyncEnumerableTests : TestBase
 			Assert.False(running.CallbackFinished.Task.IsCompleted);
 			Task prefetchCancel = Task.Run(prefetchAfterStart.Cancel);
 			await prefetchCancel.WithCancellation(this.TimeoutToken);
+			await this.WaitForOwnedPrefetchCancelAsync(running);
 			Assert.False(running.CallbackFinished.Task.IsCompleted);
 			Assert.False(this.TimeoutToken.IsCancellationRequested);
 
@@ -1043,7 +1047,9 @@ public partial class AsyncEnumerableTests : TestBase
 
 		// GetAsyncEnumerator registers the holding callback, cancels the captured token, and does not
 		// return until the replacement list is installed. Startup observation therefore sees that
-		// replacement first. Prefetch cancellation has to return while the callback is still held.
+		// replacement first. The iterator stays pending until its owned prefetch token is canceled,
+		// and that cancel has to finish while the callback is still held. Iterator disposal joins
+		// the held callback, so the prefetch task is awaited after the callback is released.
 		using CancellationTokenSource captured = new();
 		using CancellationTokenSource prefetch = CancellationTokenSource.CreateLinkedTokenSource(this.TimeoutToken);
 		ReplacedRegistrationListIterator iterator = new()
@@ -1065,6 +1071,7 @@ public partial class AsyncEnumerableTests : TestBase
 			Assert.False(iterator.CallbackFinished.Task.IsCompleted);
 			Task prefetchCancel = Task.Run(prefetch.Cancel);
 			await prefetchCancel.WithCancellation(this.TimeoutToken);
+			await this.WaitForOwnedPrefetchCancelAsync(iterator);
 			Assert.False(iterator.CallbackFinished.Task.IsCompleted);
 			Assert.False(this.TimeoutToken.IsCancellationRequested);
 
@@ -1575,6 +1582,16 @@ public partial class AsyncEnumerableTests : TestBase
 		}
 	}
 
+	// The caller's Cancel() returns after owned cancellation is queued. Wait until that owned token is canceled.
+	private async Task WaitForOwnedPrefetchCancelAsync(ReplacedRegistrationListIterator iterator)
+	{
+		while (!iterator.PrefetchToken.CanBeCanceled || !iterator.PrefetchToken.IsCancellationRequested)
+		{
+			this.TimeoutToken.ThrowIfCancellationRequested();
+			await Task.Yield();
+		}
+	}
+
 	private async Task AwaitCompletionAsync(Task completion)
 	{
 		try
@@ -2000,7 +2017,8 @@ public partial class AsyncEnumerableTests : TestBase
 #endif
 		private static FieldInfo? TryGetRegistrationsField()
 		{
-			FieldInfo? field = typeof(CancellationTokenSource).GetField("_registrations", BindingFlags.Instance | BindingFlags.NonPublic);
+			FieldInfo? field = typeof(CancellationTokenSource).GetField("_registrations", BindingFlags.Instance | BindingFlags.NonPublic)
+				?? typeof(CancellationTokenSource).GetField("_callbackPartitions", BindingFlags.Instance | BindingFlags.NonPublic);
 			if (field is null)
 			{
 				return null;
@@ -2035,10 +2053,24 @@ public partial class AsyncEnumerableTests : TestBase
 		{
 			// Register after Delay so this callback runs first and can replace the list before it waits.
 			// Startup cancellation registers earlier, before prefetch observes the linked source.
-			Task pending = Task.Delay(Timeout.Infinite, cancellationToken);
+			// Wait on the prefetch token. The linked token can already be canceled, and a held linked
+			// callback runs before the iterator's own linked callback, so waiting on the linked token
+			// would let MoveNext finish or stay blocked before prefetch cancellation is visible.
+			CancellationToken pendingToken = this.PrefetchToken.CanBeCanceled ? this.PrefetchToken : cancellationToken;
+			Task pending = Task.Delay(Timeout.Infinite, pendingToken);
 			if (!this.Registered.Task.IsCompleted)
 			{
-				this.Registration!.Register();
+				if (cancellationToken.IsCancellationRequested)
+				{
+					// An already-canceled token runs the holding callback before Register returns.
+					// Keep that callback off this thread so MoveNext can stay pending on the prefetch token.
+					ThreadPool.QueueUserWorkItem(static state => ((ReplacedRegistrationListIterator)state!).Registration!.Register(), this);
+					await this.CallbackEntered.Task.WaitAsync(TestBase.UnexpectedTimeout, CancellationToken.None).ConfigureAwait(false);
+				}
+				else
+				{
+					this.Registration!.Register();
+				}
 			}
 
 			await pending.ConfigureAwait(false);
@@ -2062,9 +2094,20 @@ public partial class AsyncEnumerableTests : TestBase
 					owner.Registration.Register();
 					CancellationTokenSource capturedSource = owner.CapturedSource ?? throw new InvalidOperationException("The captured source is required to cancel during startup.");
 					ThreadPool.QueueUserWorkItem(static state => ((CancellationTokenSource)state!).Cancel(), capturedSource);
-					owner.CallbackEntered.Task.GetAwaiter().GetResult();
+					int callbackTimeout = TestBase.UnexpectedTimeout == Timeout.InfiniteTimeSpan ? Timeout.Infinite : (int)TestBase.UnexpectedTimeout.TotalMilliseconds;
+					if (!owner.CallbackEntered.Task.Wait(callbackTimeout, cancellationToken))
+					{
+						throw new TimeoutException("The linked callback did not start before the unexpected timeout.");
+					}
+
+					DateTime deadline = TestBase.UnexpectedTimeout == Timeout.InfiniteTimeSpan ? DateTime.MaxValue : DateTime.UtcNow + TestBase.UnexpectedTimeout;
 					while (!owner.ReplacedList)
 					{
+						if (DateTime.UtcNow >= deadline)
+						{
+							throw new TimeoutException("The replacement registration list was not installed before the unexpected timeout.");
+						}
+
 						Thread.SpinWait(20);
 					}
 				}
