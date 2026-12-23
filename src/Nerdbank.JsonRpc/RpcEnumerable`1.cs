@@ -1259,7 +1259,7 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			/// <param name="empty">Receives whether the callback chain is empty when the chain can be read.</param>
 			/// <returns><see langword="true"/> when the callback chain was read.</returns>
 #if NET
-			[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "Best-effort read of the runtime callback chain. When the field is trimmed, the waiter keeps tracking list identity.")]
+			[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "Best-effort read of the runtime callback chain. The nested registration type is preserved so this field stays readable in trimmed and NativeAOT apps.")]
 #endif
 			private static bool TryReadCallbacksEmpty(object list, out bool empty)
 			{
@@ -1282,6 +1282,10 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 			}
 
 #if NET
+			// NativeAOT keeps a field looked up on FieldType only when the nested type is preserved.
+			// Without Callbacks, an unverified waiter cannot tell a replacement list from the original.
+			[System.Diagnostics.CodeAnalysis.DynamicDependency("_registrations", typeof(CancellationTokenSource))]
+			[System.Diagnostics.CodeAnalysis.DynamicDependency("Callbacks", "System.Threading.CancellationTokenSource.Registrations", "System.Private.CoreLib")]
 			[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "Best-effort lookup of the runtime callback list. When the field is trimmed, the waiter falls back to the linked wait handle.")]
 #endif
 			private static bool TryGetRegistrationsField(out FieldInfo? field)
@@ -1300,7 +1304,12 @@ internal sealed class RpcEnumerable<T> : IAsyncEnumerable<T>, IRpcEnumerable
 							// wait-handle fallback instead.
 							registrationsField = typeof(CancellationTokenSource).GetField("_registrations", BindingFlags.Instance | BindingFlags.NonPublic)
 								?? typeof(CancellationTokenSource).GetField("_callbackPartitions", BindingFlags.Instance | BindingFlags.NonPublic);
-							callbacksField = registrationsField?.FieldType.GetField("Callbacks", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+
+							// FieldType does not keep the nested type's fields alive under trimming.
+							// The nested type name does, and Callbacks is what distinguishes a replacement list.
+							Type? registrationsType = typeof(CancellationTokenSource).GetNestedType("Registrations", BindingFlags.NonPublic);
+							callbacksField = registrationsType?.GetField("Callbacks", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+								?? registrationsField?.FieldType.GetField("Callbacks", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
 							Volatile.Write(ref lookupState, registrationsField is null ? 2 : 1);
 						}
 					}
