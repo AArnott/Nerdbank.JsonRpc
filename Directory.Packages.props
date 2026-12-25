@@ -27,6 +27,7 @@
     <PackageVersion Include="Nerdbank.MessagePack" Version="1.5.22-alpha" />
     <PackageVersion Include="Nerdbank.Streams" Version="2.15.4-alpha" />
     <PackageVersion Include="System.IO.Pipes.AccessControl" Version="5.0.0" />
+    <PackageVersion Include="System.Security.Cryptography.Pkcs" Version="10.0.16" />
     <PackageVersion Include="System.Threading.Channels" Version="10.0.16" />
     <PackageVersion Include="System.Threading.Tasks.Dataflow" Version="10.0.16" />
     <PackageVersion Include="StreamJsonRpc" Version="2.26.154" />
